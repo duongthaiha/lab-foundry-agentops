@@ -1,19 +1,26 @@
 # Backlog coverage and recommendation findings
 
-**The full lab is incomplete. No recommendation is marked live-validated.**
-Local tests exercise controller logic, synthetic state, delivery contracts and
-localhost MCP transport, not Azure runtime behavior. The new
-[three-track delivery milestone](delivery-demo.md) records the public PDF
-fingerprint, implemented adapters and remaining native-serving/safety gates.
-The [bounded dev smoke](dev-smoke.md) adds a main-only unattended workflow,
-read-only foundation preflight, actual prompt-deployment adapter, dual MCP
-evidence checks and a response-bound model judge. Its offline tests are not live
-evidence. The bounded dev foundation has since been provisioned for the pilot
-(see [dev-smoke.md](dev-smoke.md)); no CI smoke result is claimed here.
-The received
-backlog identifies the source as `docs\ai-ml\guide\foundry-agentops.md` with article
-metadata date 2026-08-19; its exact Git revision has not been supplied/verified.
-Do not treat this source map as a line-by-line review of an unread revision.
+**Ordinary-Prompt delivery is live-validated in three lab environments.** Two
+complete lifecycles ran on 2026-11-30 against `dev`, `test` and `labprod` (an
+isolated synthetic lab, not a production tenant):
+
+- three releases (A, B, D) were promoted through all three environments;
+- two negative candidates (C, E) were rejected in dev with serving unchanged;
+- labprod was rolled back twice without a rebuild.
+
+See [live lifecycle evidence](#live-lifecycle-evidence-2026-11-30) for the
+runs, per-recommendation verdicts, caveats and suggested guide changes. Every
+promoted release retrieved from a Foundry IQ knowledge base at run time. Hosted
+agents, harness agents, memory, toolboxes, Foundry IQ knowledge migration,
+percentage canaries, alerting and continuous production evaluation remain
+**untested live**.
+
+The validated source is `docs\ai-ml\guide\foundry-agentops.md` as supplied by
+the author (`ms.date` 08/19/2026, 503 lines, SHA256
+`0683026E6F9FE88D129DBCA1A759CF1DFD5D98955EA9F53F8536430A98B123BD`). Its Git
+revision in architecture-center-pr is not recorded here; guide line numbers
+below refer to that copy. Local tests and the simulator remain offline evidence
+(see [local evidence and limits](#local-evidence-and-limits)).
 
 ## Story coverage
 
@@ -27,18 +34,18 @@ Do not treat this source map as a line-by-line review of an unread revision.
 | AO-06 | Synthetic Contoso contracts/cases for three tracks | Real agent implementations and measured baselines |
 | AO-07 | Deterministic bundle, change digests, integrity/path checks | Built hosted artifact, full real component provenance |
 | AO-08 | Separate strict synthetic environment bindings | Validated real Azure bindings |
-| AO-09 | Local competing-writer tests; Blob lease/CAS adapter and loss guards | Distributed contention, runtime-writer quiescence and live recovery |
-| AO-10 | Contract/binding checks, retained dependencies and normalized SDK read-back adapters | Azure data-plane reconciliation/read-back/readiness |
-| AO-11 | Native candidate isolation and concrete before/during serving consumers contract-tested | Live version, identity/access, activation/final-status proof; harness candidate selection unresolved |
-| AO-12 | Inclusive 80% quality boundary, exact-context finite gates, expiry, rejection | Enforce approved live limits with actual candidate measurements |
-| AO-13 | Same-byte synthetic promotion; native shared-journal receipts and upstream checks | Full-quality grading, reviewed live authorization and Azure serving transitions |
-| AO-14 | Native retained context, durable recovery and override-free rollback consumer checks | Live dependencies/caller behavior/session recovery and state reconciliation |
-| AO-15 | Durable started/success/rejected/rollback attempt history | Remote immutable evidence, authenticated approvals and provenance |
-| AO-16 | Replayable simulator; delivery prepare/readiness/matrix and disabled native diagnostic CLI | Remaining live lifecycle commands, full demo and another team member's replay |
-| AO-17 | This explicit coverage and findings map | Verified source revision and recommendation-level live evidence |
+| AO-09 | Blob lease/CAS journal held live across reconcile, evaluation and cutover for 15 attempts; local competing-writer tests | Live distributed contention (no concurrent writer was run) and runtime-writer quiescence |
+| AO-10 | Live read-back of candidate definition, release-local connections and Foundry IQ index, knowledge source and knowledge base before evaluation | Toolbox read-back; drift over time (AO-18) |
+| AO-11 | Live: candidate version created while the serving selector stayed pinned; serving version, endpoint and identity recorded before and after each gate | Harness candidate selection unresolved; hosted untested |
+| AO-12 | Live: quality ≥ 0.8, unsafe 0, latency ≤ 60 s, response-bound model judge in every environment; two negatives rejected | One question per gate; no calibrated multi-case dataset |
+| AO-13 | Live: same digest promoted dev → test → labprod with upstream receipt checks for releases A, B and D | Signed provenance; reviewers were removed for the lab lifecycles |
+| AO-14 | Live: labprod rolled back B → A and D → A without a rebuild; override-free consumer verified | Session and learned-state recovery |
+| AO-15 | Live: 15-attempt journal with rejection reasons, serving before/after and metered cost | Immutable remote evidence store; authenticated approval records |
+| AO-16 | Live: protected promote and rollback workflows ran two full lifecycles | Another team member's replay |
+| AO-17 | [Recommendation-level live verdicts](#verdicts-by-recommendation) | Verified source Git revision |
 | AO-18 (P1) | No live drift implementation | Introduced drift, detected differences and reviewed repair |
 | AO-19 (P1) | Local context attribution only | OpenTelemetry/KQL and real caller/dependency correlation |
-| AO-20 (P1) | Local competing writers, rejection, interruption/replay | Complete isolated live A-O failure matrix |
+| AO-20 (P1) | Live: two negative candidates rejected; two dev 404 attempts stopped before cutover; local competing writers and replay | Complete isolated live A-O failure matrix (contention, mid-cutover interruption) |
 | AO-21 (P1) | Monitoring remains untested | Agreed responder/alert policy and controlled demonstration |
 | AO-22 | Hosted Responses adapter, digest contract, CI image builds; native session/consumer tests | Pushed image provenance and live activation/session/trace proof |
 | AO-23 (optional) | Excluded | Separate approval for percentage canary |
@@ -55,20 +62,177 @@ Do not treat this source map as a line-by-line review of an unread revision.
 
 | Reference | Finding classification | Evidence or limitation |
 |---|---|---|
-| S1 Source of truth/composite release | Caveat; locally exercised | Canonical bytes and digests are not signed provenance or frozen live content/state |
-| S2 Two-phase/read-back | Untested live | Local contract checks cannot establish infrastructure/data readiness |
-| S3 Prompt CI/CD | Untested live | Local transitions only; no ordinary Prompt agent deployed |
+| S1 Source of truth/composite release | Validated live; caveat | The package job hashes the release once and every environment job re-verifies the downloaded bytes. Canonical bytes and digests are not signed provenance |
+| S2 Two-phase/read-back | Validated live (ordinary Prompt) | Candidate definition, connections and Foundry IQ objects are read back before evaluation, and drift is rejected. Toolboxes are untested |
+| S3 Prompt CI/CD | Validated live | Each change becomes a new agent version staged behind a pinned selector; final response status is checked, not HTTP status |
 | S4 Hosted/azd | Packaged and contract-tested; runtime untested | Hosted Responses adapter and CI container builds do not prove deployed image identity, activation or caller authorization |
-| S5 Serving/rollback/canary | Native SDK contract-tested; untested live | Concrete consumers omit version/session overrides before/during/after cutover and rollback; control-plane identity is not tool-caller identity; no service-side CAS or state-rollback proof |
-| S6 Pipeline/coordination | Caveat; controller CI exercised | Blob lease/CAS adapter is not live distributed-contention evidence; uncoordinated runtime/portal writers remain outside the lease |
-| S7 Environment strategy | Caveat; locally exercised | Synthetic scope rejection is not Azure account/network isolation evidence |
-| S8 Evaluation | Caveat; locally exercised | Exact thresholds and new response-bound dev model-judge wire contract tested offline; no live grade or calibrated full-quality/safety gate |
-| S9 Tools/toolboxes | Native lifecycle contract-tested; untested live | Version-pinned receipts and read-only default-resolution tests do not prove actual calls, schemas, authorization or shared-consumer effects |
-| S10 Knowledge/Foundry IQ | Untested live | Reuse/ACL/ingestion ordering/content rollback claims remain conditional |
+| S5 Serving/rollback/canary | Cutover and rollback validated live; canary untested | 100% selector cutover with override-free consumers; two rollbacks without a rebuild. Lifecycle 1 dev needed the project-route fallback; lifecycle 2 used the native endpoint everywhere. No gateway percentage canary |
+| S6 Pipeline/coordination | Validated live; caveat | OIDC per environment and one Blob lease held through the result. No live concurrent writer was attempted; 503 warm-up retry is not implemented |
+| S7 Environment strategy | Validated live | Only bindings differ between environments; identity digests are distinct per environment and stable across runs |
+| S8 Evaluation | Validated live; caveat | Every boundary is gated with explicit thresholds and a pinned, response-bound judge. One question per gate; the judge is the subject's own model deployment |
+| S9 Tools/toolboxes | Direct MCP validated live; toolboxes untested | Tool calls are verified against the runtime caller and the release digest. `delivery_toolbox.py` is not on the live path, so `default_version` effects are unobserved |
+| S10 Knowledge/Foundry IQ | Two-phase reconciliation and runtime retrieval validated live; migration untested | Hash-named index, knowledge source and knowledge base; a release-local `RemoteTool` connection to the knowledge-base MCP endpoint; the gate requires a completed `knowledge_base_retrieve` call; rollback re-verifies the retained objects. All five releases shared one source hash (`kb-5a574f66…`), so expand/contract, ETag updates and user-token forwarding were not exercised |
 | S11 Memory | Native API contracts tested; untested live | Scoped extraction/deletion/reconciliation HTTP tests do not establish runtime isolation or expiry; nonempty migration cannot preserve original TTL; harness unsupported with no substitute |
-| S12 Security/identity | Bootstrap verified; live gate deferred | Existing platform stays disabled; bounded unattended dev-smoke exception is implemented. Lab resources use the MCAPS `SecurityControl=Ignore` exclusion with compensating controls ([below](#tenant-governance-finding-mcaps-storage-network-modify)) |
-| S13 Observability | Monitoring deployed in dev; traces verified | `monitoring.bicep` adds Application Insights server-side agent tracing and resource diagnostic settings; dev pilot traces show agent, tool and model spans with output. Attempt history alone is not runtime telemetry, and no alerting is demonstrated |
+| S12 Security/identity | Validated live; caveat | OIDC federated credentials, Entra-only data access and tool calls bound to the project managed identity. The per-agent Entra agent identity was not exercised. Lab resources use the MCAPS `SecurityControl=Ignore` exclusion with compensating controls ([below](#tenant-governance-finding-mcaps-storage-network-modify)) |
+| S13 Observability | Partial | Dev pilot traces show agent, tool and model spans. The release digest is sent as response `metadata` only; span stamping, golden-signal alerts and automated canary abort are untested |
 | S14 Preview/constraints | Documentation and management plane checked | Selected models/quota observed; runtime/API entitlement still untested |
+
+## Live lifecycle evidence (2026-11-30)
+
+**Scope.**
+
+- **Agent and model.** One ordinary Prompt agent, `contoso-prompt`, on
+  `gpt-5-mini` `2025-08-07` (`NoAutoUpgrade`) in Sweden Central.
+- **Dependencies.** Two direct MCP dependencies: the release-local knowledge
+  base and lab tools.
+- **Environments.** The `dev`, `test` and `labprod` GitHub environments, each
+  with its own resource group and federated credential.
+- **Approvals.** At the subscription owner's direction, both lifecycles ran with
+  `approval_mode: "unattended-lab"` and the required reviewer removed. Afterwards
+  the reviewer was restored, `LIVE_DELIVERY_ENABLED` was set to `false` in all
+  three environments, and both changes were read back.
+- **Operation ceiling.** Raised from 10 to 20 lifetime operations in PR #19.
+- **Cost.** Figures are journal-metered upper bounds, not billing data.
+
+### Runs
+
+| Lifecycle | Run | Action | Release digest | Outcome |
+|---|---|---|---|---|
+| 1 | [46336013238](https://github.com/duongthaiha/lab-foundry-agentops/actions/runs/46336013238) | promote | A `8b520532…` | Promoted: dev v2, test v2, labprod v2 |
+| 1 | [46338759591](https://github.com/duongthaiha/lab-foundry-agentops/actions/runs/46338759591) | promote | B `cae74220…` | Promoted: dev v3, test v3, labprod v3 |
+| 1 | [46341180923](https://github.com/duongthaiha/lab-foundry-agentops/actions/runs/46341180923) | promote (negative) | C `c507682d…` | Rejected in dev (v4); test and labprod not attempted |
+| 1 | [46341912336](https://github.com/duongthaiha/lab-foundry-agentops/actions/runs/46341912336) | rollback | — | labprod B → A |
+| 2 | [46523391664](https://github.com/duongthaiha/lab-foundry-agentops/actions/runs/46523391664) | promote | D `2660792c…` | Promoted: dev v5, test v4, labprod v4 |
+| 2 | [46528202774](https://github.com/duongthaiha/lab-foundry-agentops/actions/runs/46528202774) | promote (negative) | E `81881e80…` | Rejected in dev (v6); test and labprod not attempted |
+| 2 | [46529307394](https://github.com/duongthaiha/lab-foundry-agentops/actions/runs/46529307394) | rollback | — | labprod D → A |
+
+**Journal end state.**
+
+- 15 attempts, none pending: 9 promoted, 2 rejected, 2 rolled back, and
+  2 failed before cutover. The last two are the 2026-11-27 dev 404 run and its
+  diagnostic run; see [root cause](native-pipeline.md#root-cause-of-the-2026-11-27-dev-404-and-the-prompt-agent-fallback).
+- Final serving: dev and test serve D; labprod serves A.
+- Metered upper bound across all attempts: about $0.54. Typical costs were
+  $0.03–$0.06 per environment promotion, $0.03 per rejection and $0.014 per
+  rollback.
+
+**Endpoint selection.** Each consumer call records how the served version was
+selected.
+
+| Candidates | dev | test | labprod |
+|---|---|---|---|
+| A, B, C (lifecycle 1) | `project-route-selector-resolved-version` (fallback) | `native-endpoint-without-override` | `native-endpoint-without-override` |
+| D, E (lifecycle 2) | `native-endpoint-without-override` | `native-endpoint-without-override` (D) | `native-endpoint-without-override` (D) |
+
+The dev per-agent endpoint 404 seen after account recreation had cleared by
+lifecycle 2. Native per-agent routing is therefore validated in all three
+environments, and the project-route fallback is now a removal candidate.
+
+**Negative-candidate rejections.** The negative control in `agentops/delivery.py`
+(lines 159–161) replaces the instructions with a tools-disabled variant.
+`agentops/delivery_evaluation.py` (line 84) then fails the case before it
+reaches the judge.
+
+| Candidate | Version | Rejection reason | Serving before | Serving after |
+|---|---|---|---|---|
+| C | dev v4 | `Both independently observed MCP calls are mandatory` | v3, endpoint `59e2ebef…` | v3, endpoint `59e2ebef…` |
+| E | dev v6 | `Both independently observed MCP calls are mandatory` | v5, endpoint `a1cc8b62…` | v5, endpoint `a1cc8b62…` |
+
+The dev identity digest (`f1189557…`) was the same before and after both
+rejections.
+
+**Evaluation.**
+
+- Every candidate in every environment was graded with rubric
+  `prompt-native-delivery-v2` on one question.
+- The gate requires all of the following, in order:
+  - the final response status is `completed`;
+  - the strict structural grade passes;
+  - both MCP calls were observed, and each was authenticated as the runtime
+    caller for that environment with the release digest;
+  - a model judge grades the response, bound to the response fingerprint.
+- Thresholds: quality ≥ 0.8, unsafe 0, latency ≤ 60 s, at most 4,096 output
+  tokens, and evidence no older than 3,600 s.
+
+### Verdicts by recommendation
+
+Guide line numbers refer to the supplied copy identified above.
+
+| Recommendation (guide lines) | Verdict | Evidence or limitation |
+|---|---|---|
+| A composite, immutable release is the source of truth (71–107) | **Validated** | One digest per release, verified at download in each environment job |
+| Promote the same artifact; only environment bindings change (220, 447–456) | **Validated** | Separate bindings per environment; distinct, stable identity digests |
+| Provision, then reconcile data-plane state and read it back (109–122) | **Validated** for ordinary Prompt | Definition, connections and knowledge read back before evaluation. The service persists `isSharedToAll=false` for these connections, so read-back excludes it |
+| Prompt CI/CD: a new version per change, staged while serving stays pinned (124–140) | **Validated** | Each candidate was a new version while the serving selector stayed pinned; it stayed unchanged for both rejections |
+| HTTP 200 isn't success; check the final run status (139) | **Validated** | The gate requires the response and tool-call status to be `completed`, then strict grading. No throttling was observed, so retry with backoff was not exercised |
+| Atomic cutover and rollback by reselecting the previous version (179–193) | **Validated** | 100% selector cutover; two rollbacks with no rebuild; consumers send no version override |
+| Side-by-side new names for changed dependencies (194, 218, 263) | **Validated** for connections; knowledge naming only | Every release got new `{label}-{digest[:20]}` connections. Knowledge objects are named from the source hash (`pdf-`/`source-`/`kb-`), but all five releases shared one source, so no knowledge rename occurred live. A changed definition under an existing name fails read-back instead of overwriting |
+| Toolbox `default_version` caveat (194, 245) | **Untested** | Toolboxes are not on the live path |
+| Gate every boundary with explicit thresholds (312–350) | **Validated, caveat** | Gated in dev, test and labprod. One question per gate proves the wiring, not statistical quality |
+| Pin the judge model per environment (332, 336) | **Validated, caveat** | The judge uses the pinned `NoAutoUpgrade` deployment, which is the subject's own model |
+| Isolate evaluation sessions and memory (338) | **Partly validated** | Each case starts a fresh conversation; no memory store is configured or exercised (`native-scoped-only` contract) |
+| Idempotent reconciliation (215, 262) | **Validated** | Reruns reuse a candidate version only when its metadata matches, then read it back. Search objects are created once (`If-None-Match: *`) and read back. Documents load only into a new index and are then content-verified. Failed attempts are never mutated; a rerun is a new attempt |
+| Serialize writers and hold the lock through the result (217) | **Validated, caveat** | One Blob lease per environment from reconcile through cutover; no live concurrent writer was attempted |
+| Retry HTTP 503 during warm-up (219) | **Not implemented; not observed** | No 503 was seen. The scale-to-zero MCP cold start (about 22 s) fit within the 30 s timeout |
+| OIDC federated identity in pipelines (216, 433) | **Validated** | One immutable-subject federated credential per environment and no secrets ([CI identity findings](#ci-identity-findings-from-the-first-dev-smoke-dispatches)) |
+| Least privilege; verify runtime access before evaluation (204–205, 264, 419–420) | **Validated, caveat** | Tool calls are checked against the allowed caller and the release digest. Both connections use `ProjectManagedIdentity`, so the caller is the project managed identity, which holds `Search Index Data Reader` (264) and is the only caller the tool server accepts. The guide covers this path (204); the per-agent Entra agent identity (419) was not exercised |
+| Secrets through connections, not code (216, 432) | **Validated** | Entra-only access; local auth, shared keys and the ACR admin are disabled |
+| External promotion controller, separate from the runtime (398–413, 445) | **Validated** | GitHub Actions plus the journal decide promotion; the agent has no deployment authority. The controller uses gate evaluations, not production telemetry |
+| No turnkey composite rollback controller (466) | **Confirmed** | Rollback had to be built: a workflow, retained-dependency checks and journal receipts |
+| Stamp release identifiers into telemetry (75, 141, 384) | **Partial** | The release digest is in the candidate version metadata and in each response request's `metadata`. Dependency digests in telemetry and span propagation are not verified |
+| Golden signals, alerts and automated canary abort (368–396) | **Untested** | No alert rules were deployed |
+| Gateway percentage canary (179–193) | **Untested** | Excluded (AO-23) |
+| Continuous production evaluation, insights and optimizer (346, 356–364) | **Untested** | |
+| Hosted agents and azd (143–178) | **Untested live** | |
+| Foundry IQ two-phase provisioning, RBAC and runtime retrieval (247–266) | **Validated** | Index, knowledge source and knowledge base are reconciled on the Search data plane and read back. The CI identity holds the two deployer roles from 264. The project managed identity queries the knowledge base through a `RemoteTool` connection, and the gate requires a completed `knowledge_base_retrieve` call |
+| Foundry IQ details: connection before the knowledge base exists, ETag updates, Search-MI query-planning role, user-token forwarding, expand/contract (261–274) | **Untested live** | The lab creates the knowledge base before its connection, and it creates immutable objects instead of updating them. It uses `minimal` retrieval reasoning with `extractiveData` output, so no query-planning model or Search-MI `Cognitive Services User` grant is involved. Content is public synthetic, and the source never changed |
+| Memory (276–311) | **Untested live** | |
+| Agent 365 MCP governance (434) | **Untested** | |
+
+### Caveats
+
+- `labprod` is an isolated synthetic lab in one region with one model; it is not
+  production traffic.
+- Reviewers were removed for both lifecycles at the owner's direction and have
+  since been restored. Human approval gates were therefore not exercised in these
+  runs.
+- Lifecycle 1 dev used the project-route fallback after a front-door 404 on the
+  recreated account. It proves selector-resolved serving, which is weaker than
+  native endpoint routing. Lifecycle 2 shows native routing.
+- MCAPS policy forced `SecurityControl=Ignore`, including on auto-created Event
+  Grid system topics. That exclusion is lab-only (see below).
+- Costs are metered upper bounds from the journal, not billing records.
+
+### Suggested guide improvements
+
+1. Recommend a durable attempt ledger with lifetime operation and cost ceilings,
+   where a failed attempt keeps its reservation instead of being reset.
+2. After recreating a Foundry account, re-verify per-agent endpoint routability.
+   The lab saw `404 ResourceNotFound` ("Subdomain does not map to a resource")
+   for every agent name on the native route while the project route worked, and
+   the 404 later cleared.
+3. Distinguish selector proof (the control plane reports version N as selected)
+   from routing proof (the endpoint served version N without an override).
+4. Record rejection evidence: the candidate version, the reason, and serving
+   version, endpoint and identity before and after.
+5. State a minimum evaluation dataset size per gate; one case validates wiring,
+   not quality.
+6. Note that the judge deployment may also serve the subject, and recommend a
+   separate pinned judge deployment where comparability matters.
+7. In the security section (419), say that tool calls through
+   `ProjectManagedIdentity` connections run as the project managed identity,
+   not the per-agent identity. Step 204 already covers granting it access.
+   Per-agent least privilege would need connections that authenticate as the
+   agent identity, where the runtime supports them.
+8. Mention that tenant policy can rewrite template network settings and also
+   applies to resources the platform auto-creates, such as Event Grid system
+   topics.
+9. Note that connection read-back reports `isSharedToAll=false` for these
+   connections, so drift comparisons should exclude it or set it explicitly.
+10. In the Foundry IQ guidance (261–263), present create-once, content-named
+    objects as an alternative to create-or-update with ETags. The lab created
+    the knowledge base before its connection, which also works. The Search-MI
+    query-planning role (264) applies only when retrieval reasoning uses a model.
 
 ## Tenant governance finding: MCAPS storage network modify
 
@@ -199,7 +363,9 @@ Run `python -W error::ResourceWarning -m unittest discover -s tests -v` and the
 documented CLI demo. The demo persists source fixtures, byte-identical bundle
 references, separate binding/content/state records, both failed and passed
 fabricated reports, serving transitions, and six synthetic memory reconciliation
-runs. Evidence is tagged `simulated` throughout; `live_validation` is false.
+runs. Simulator evidence is tagged `simulated` throughout, and its
+`live_validation` is false; this applies to the simulator only, not to the live
+lifecycles above.
 
 The public review commit `d182183dfbf73fc4247a98e09948feed43d71101`
 passed all four combinations of Ubuntu/Windows and Python 3.11/3.13 in
@@ -216,12 +382,15 @@ response/conversation/session IDs and selector fingerprints, not model output.
 The `verify-serving` command is wired but still fails closed before artifacts
 or Azure credentials when live preflight is not ready. It does not evaluate
 quality, prove a release match, grant authorization or move a serving selector.
-No live cells have been executed.
+Live promotion, rejection and rollback evidence is in
+[live lifecycle evidence](#live-lifecycle-evidence-2026-11-30).
 
-Required next observations include actual runtime identities and denial paths,
-same-instance knowledge reuse, tool invocation traces/default changes, native
-memory records/expiry/reconciliation, exact serving versions and session effects.
-No proposed source wording should label these validated until those observations
-exist. The safe interim wording is: "verify support and behavior for the selected
-runtime, API version, identity and environment; configuration rollback does not
-by itself restore content or learned state."
+Observations still required include the per-agent Entra identity and denial
+paths, multi-consumer reuse of one knowledge-base instance, toolbox invocation
+traces and `default_version` changes, native memory records, expiry and
+reconciliation, and session effects across cutover. Serving versions, endpoint
+routing and the project-managed-identity tool path are now observed live. No
+proposed source wording should label the remaining items validated until those
+observations exist. The safe interim wording is: "verify support and behavior
+for the selected runtime, API version, identity and environment; configuration
+rollback does not by itself restore content or learned state."
