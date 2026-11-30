@@ -1,0 +1,37 @@
+name: Diagnose existing dev baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: Failed promotion run containing the original immutable release
+        type: string
+        required: true
+      digest:
+        description: Exact SHA256 of the failed release artifact
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agentops-native-lifecycle
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/deliver-environment.yml
+    secrets:
+      DELIVERY_BINDING: ${{ secrets.DELIVERY_BINDING }}
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+      id-token: write
+    with:
+      environment: dev
+      action: diagnose-baseline
+      digest: ${{ inputs.digest }}
+      artifact_run_id: ${{ inputs.artifact_run_id }}

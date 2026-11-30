@@ -296,6 +296,19 @@ are deleted, and the rollback does not roll back mutable user memory.
 
 ## Failure and pause behavior
 
+Native consumer SDK failures retain `request_failure` in the protected
+`native.<environment>.history` record: consumer stage, conversation/Responses
+operation, error type, HTTP status when available, and an allowlisted service
+error code. Unknown top-level codes are omitted with `service_error_code_redacted=true`;
+an absent code stays null and is never inferred from HTTP 404. Only recognized
+inner error codes, known parameter names, a UUID-shaped request ID and fixed
+labels for explicit service messages such as "No conversation found with id"
+can add detail. An unrecognized message generates no label. SDK messages,
+raw response bodies and raw headers are not copied. The original exception is rethrown,
+with no added request or retry, and public error redaction is unchanged.
+This diagnostic does not identify a missing resource without service evidence,
+authorize a replay, or retroactively enrich an earlier failed attempt.
+
 An ordinary grading rejection is terminal and leaves serving unchanged.
 Failures before the first target mutation are recorded as
 `failed-before-mutation`. After idempotent dependency/candidate work starts, a
@@ -321,9 +334,34 @@ Rollback refuses a stale digest, missing prior evaluated release, changed old
 version, missing dependency, altered content or changed MCP image. Keep the
 dependency graph available for the rollback window.
 
-To pause, close `LIVE_DELIVERY_ENABLED` and disable **both** `promote.yml` and
-`rollback.yml`; disablement is rechecked by active writers. Changing a GitHub
+To pause, close `LIVE_DELIVERY_ENABLED` and disable `promote.yml`,
+`rollback.yml` and `diagnose-dev-baseline.yml`; disablement is rechecked
+by active writers. Changing a GitHub
 variable alone does not rewrite variables already captured by a running job.
 No cleanup or automatic teardown is scheduled by these workflows. Restored dev
 and any subsequently provisioned test/prod resources stay available and continue
 incurring standing cost until the operator explicitly chooses otherwise.
+
+### Diagnose a failed first dev response without retrying promotion
+
+If the initial baseline consumer got `NotFoundError`, first correlate the
+agent endpoint POST and inner `create_response` in the dev account's
+`AzureDiagnostics` using `CorrelationId`. A 404 alone does not distinguish a
+missing model, conversation or other resource. In particular, a CI-created
+conversation returning 404 to an operator is not proof it was missing for CI.
+Private failure records retain a UUID-shaped service request ID when available;
+use it and the UTC time for a service-side investigation. Do not copy raw
+headers, prompts, error bodies or private bindings to the public log.
+
+If that evidence is inconclusive, use **Diagnose existing dev baseline**, not
+**Re-run jobs**. Review the current main SHA and a new dev-only policy with
+`actions: ["diagnose-baseline"]`, only the failed artifact digest, and
+`allow_bootstrap: false`. Keep test and labprod closed. After a separate
+go-ahead, open dev admission for the new run, dispatch with the original
+`artifact_run_id` and `digest`, and approve its dev environment in GitHub.
+Close dev admission when it terminates. The job consumes one of the ten
+operations and retains its own $0.50 reservation even if the request fails.
+It allows one diagnostic request sequence per failed promotion: one fresh
+conversation and one response on the unmodified serving endpoint. It never
+bootstraps, creates a candidate, evaluates, cuts over or advances downstream.
+`baseline-responded` verifies the baseline only; it is not release acceptance.

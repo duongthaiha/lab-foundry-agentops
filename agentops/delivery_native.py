@@ -2,16 +2,40 @@
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime, timezone
 from typing import Callable
 
 from azure.ai.projects.models import VersionRefIndicator
 from azure.core.exceptions import ResourceNotFoundError
+from openai import APIError, APIStatusError
 
 from .contracts import ENVIRONMENTS, digest_value, fields, fingerprint, instant, require, utc_now
 from .delivery_azure import project_shape
 from .delivery_contracts import MAX_OUTPUT_TOKENS, validate
+
+
+_SAFE_SERVICE_ERROR_CODES = frozenset({
+    "NotFound", "ResourceNotFound", "DeploymentNotFound", "AgentNotFound", "AgentVersionNotFound",
+    "ModelNotFound", "ConversationNotFound", "not_found", "model_not_found", "agent_not_found",
+    "conversation_not_found", "deployment_not_found", "version_not_found", "invalid_request_error", "404",
+    "Unauthorized", "Forbidden", "AuthorizationFailed", "InvalidApiVersionParameter",
+    "UnsupportedApiVersion", "InternalServerError",
+})
+
+
+def _missing_resource_message(message: object) -> str | None:
+    """Classify explicit service wording, not generic 404s; never retain the message."""
+    if not isinstance(message, str):
+        return None
+    if message.casefold().startswith("the api deployment for this resource does not exist."):
+        return "deployment-does-not-exist"
+    match = re.fullmatch(r"(?:no (conversation|agent|model) found with id '[^'\r\n]+'|"
+                         r"(conversation|agent|model) '[^'\r\n]+' (?:was )?not found)\.?", message, re.I)
+    if match:
+        return (match[1] or match[2]).lower() + "-not-found"
+    return None
 
 
 def runtime_of(definition: dict) -> str:
@@ -262,10 +286,15 @@ class NativeDelivery:
             digest_value(value, key)
         return context
 
-    def _consumer(self, name: str, question: str, digest: str, serving: dict, attempt: dict, state: dict) -> dict:
+    def _consumer(self, name: str, question: str, digest: str, serving: dict, attempt: dict, state: dict,
+                  *, stage: str) -> dict:
+        conversation_recorded = False
+
         def remember_conversation(conversation_id):
+            nonlocal conversation_recorded
             attempt.setdefault("consumer_conversations", []).append(conversation_id)
             self.journal.save(state)
+            conversation_recorded = True
 
         def remember_session(session):
             owned = [item["session_id"] for row in self._state(state)["history"]
@@ -274,9 +303,41 @@ class NativeDelivery:
             attempt.setdefault("owned_sessions", []).append(session)
             self.journal.save(state)
 
-        return self.runtime.invoke_serving(name, question, digest, serving, remember_conversation, remember_session)
+        try:
+            return self.runtime.invoke_serving(name, question, digest, serving, remember_conversation, remember_session)
+        except APIError as exc:
+            code = exc.code
+            safe_code = isinstance(code, str) and code in _SAFE_SERVICE_ERROR_CODES
+            attempt["request_failure"] = {
+                "service": "foundry", "stage": stage,
+                "operation": "responses.create" if conversation_recorded else "conversations.create",
+                "error_type": type(exc).__name__,
+                "http_status": exc.status_code if isinstance(exc, APIStatusError) else None,
+                "service_error_code": code if safe_code else None,
+                "service_error_code_redacted": code is not None and not safe_code,
+            }
+            body = exc.body
+            if isinstance(body, dict):
+                inner = body.get("innererror") or body.get("inner_error")
+                if isinstance(inner, dict) and isinstance(inner.get("code"), str):
+                    if inner["code"] in _SAFE_SERVICE_ERROR_CODES:
+                        attempt["request_failure"]["inner_service_error_code"] = inner["code"]
+                if isinstance(exc.param, str) and exc.param in {"conversation", "model", "agent_reference"}:
+                    attempt["request_failure"]["service_error_param"] = exc.param
+                if isinstance(exc, APIStatusError) and exc.status_code == 404:
+                    message_kind = _missing_resource_message(body.get("message"))
+                    if message_kind:
+                        attempt["request_failure"]["service_message_kind"] = message_kind
+            if isinstance(exc, APIStatusError):
+                for header in ("apim-request-id", "x-ms-request-id", "x-request-id"):
+                    value = exc.response.headers.get(header, "")
+                    if re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", value):
+                        attempt["request_failure"]["service_request_id"] = value.lower()
+                        break
+            # The caller persists this with its terminal state, never the raw error or headers.
+            raise
 
-    def verify_serving(self, bundle: dict, digest: str) -> dict:
+    def verify_serving(self, bundle: dict, digest: str, *, expected: dict | None = None) -> dict:
         """A protected consumer diagnostic, not release evaluation or permission to promote."""
         validate(bundle)
         require(fingerprint(bundle) == digest, "Release digest mismatch")
@@ -284,6 +345,8 @@ class NativeDelivery:
         with self.journal.locked() as state:
             native = self._state(state)
             before = self.runtime.snapshot(name)
+            if expected is not None:
+                require(before == expected, "Diagnostic baseline changed before invocation")
             actual = self.runtime.foundry.get_version(name, before["version"])
             require(runtime_of(actual["definition"]) == bundle["runtime"], "Serving runtime differs from the release")
             attempt = {"action": "verify-serving", "operation_release_digest": digest,
@@ -291,7 +354,8 @@ class NativeDelivery:
             native["history"].append(attempt)
             self.journal.save(state)
             try:
-                observed = self._consumer(name, bundle["evaluation"]["questions"][0], digest, before, attempt, state)
+                observed = self._consumer(name, bundle["evaluation"]["questions"][0], digest, before, attempt, state,
+                                          stage="verify-serving")
                 attempt.update({"status": "serving-verified", "consumer": observed,
                                 "release_validated": False, "full_gate_passed": False, "completed_at": utc_now()})
                 self.journal.save(state)
@@ -319,7 +383,8 @@ class NativeDelivery:
             self.journal.save(state)
             try:
                 attempt["consumer_before"] = self._consumer(
-                    name, bundle["evaluation"]["questions"][0], digest, before, attempt, state)
+                    name, bundle["evaluation"]["questions"][0], digest, before, attempt, state,
+                    stage="consumer-before")
                 self.journal.save(state)
                 version = self.runtime.candidate(
                     name, definition, {"release_digest": digest, "purpose": "candidate"}, before)
@@ -331,7 +396,8 @@ class NativeDelivery:
                     name, version["version"], bundle["runtime"], question, digest, before, remember_session)
                     for question in bundle["evaluation"]["questions"]]
                 attempt["consumer_during"] = self._consumer(
-                    name, bundle["evaluation"]["questions"][0], digest, before, attempt, state)
+                    name, bundle["evaluation"]["questions"][0], digest, before, attempt, state,
+                    stage="consumer-during")
                 self.journal.save(state)
                 self.journal.check()
                 grades = [evaluator(item) for item in observations]
@@ -404,7 +470,7 @@ class NativeDelivery:
                 after = self.runtime.cutover(candidate["name"], candidate["version"], candidate["before"])
                 self.journal.check()
                 observed = self._consumer(candidate["name"], candidate["consumer_question"],
-                                          digest, after, attempt, state)
+                                          digest, after, attempt, state, stage="consumer-after-cutover")
                 require(self._context(candidate["definition"]) == candidate["context"], "Context changed during cutover")
                 attempt.update({"status": "promoted", "after": after, "consumer": observed})
                 native["serving"][candidate["name"]] = attempt
@@ -444,7 +510,8 @@ class NativeDelivery:
                     name, retained["previous"]["version"], before)
                 self.journal.check()
                 observed = self._consumer(name, retained["consumer_question"],
-                                          retained["release_digest"], after, attempt, state)
+                                          retained["release_digest"], after, attempt, state,
+                                          stage="consumer-after-rollback")
                 require(self._context(retained["previous_definition"]) == retained["previous_context"],
                         "Retained context changed during rollback")
                 if retained["previous_receipt"] is not None:
