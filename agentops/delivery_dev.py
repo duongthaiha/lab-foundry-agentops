@@ -11,12 +11,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from openai import APIStatusError
+
 from .contracts import (
     LabError, canonical, digest_value, fields, finite, fingerprint, identifier,
     instant, parse_json, require, utc_now,
 )
 from .delivery import CONNECTION_API, REPO, connections, definition, gh, validate_target, verify_source_revision
-from .delivery_azure import BlobJournal, Foundry, project_shape
+from .delivery_azure import BlobJournal, Foundry, agent_endpoint_unroutable, pinned_agent_reference, project_shape
 from .delivery_contracts import MAX_OUTPUT_TOKENS, release
 from .delivery_evaluation import grade, judged_text, text_output
 from .delivery_knowledge import acquire_source, desired_knowledge, materialize, verify_knowledge
@@ -378,18 +380,37 @@ def run_smoke(foundry, journal, policy: dict, binding: dict, bundle: dict, pages
             require(before["version"] == version["version"], "Smoke version is not pinned")
             verify_knowledge(foundry, knowledge, pages)
             check()
+            smoke_kwargs = {"input": bundle["evaluation"]["questions"][0],
+                            "max_output_tokens": bundle["evaluation"]["max_output_tokens"], "max_tool_calls": 2,
+                            "metadata": {"release_digest": digest, "purpose": "dev-smoke-v1"}}
+            conversation = None
             with foundry.client.get_openai_client(agent_name=name, max_retries=0, timeout=60) as client:
-                conversation = client.conversations.create()
-                attempt["conversation_id"] = conversation.id
-                journal.save(state)
-                check()
-                started = time.monotonic()
-                response = client.responses.create(
-                    conversation=conversation.id, input=bundle["evaluation"]["questions"][0],
-                    max_output_tokens=bundle["evaluation"]["max_output_tokens"], max_tool_calls=2,
-                    metadata={"release_digest": digest, "purpose": "dev-smoke-v1"},
-                ).model_dump(mode="json")
-                elapsed = time.monotonic() - started
+                try:
+                    conversation = client.conversations.create()
+                except APIStatusError as exc:
+                    if not agent_endpoint_unroutable(exc):
+                        raise
+                if conversation is not None:
+                    attempt["conversation_id"] = conversation.id
+                    journal.save(state)
+                    check()
+                    started = time.monotonic()
+                    response = client.responses.create(
+                        conversation=conversation.id, **smoke_kwargs).model_dump(mode="json")
+                    elapsed = time.monotonic() - started
+            if conversation is None:
+                # The account gateway cannot route agent endpoints; serve the pinned version via the project.
+                attempt["selection"] = "project-route-pinned-version"
+                with foundry.client.get_openai_client(max_retries=0, timeout=60) as client:
+                    conversation = client.conversations.create()
+                    attempt["conversation_id"] = conversation.id
+                    journal.save(state)
+                    check()
+                    started = time.monotonic()
+                    response = client.responses.create(
+                        conversation=conversation.id, extra_body=pinned_agent_reference(name, version["version"]),
+                        **smoke_kwargs).model_dump(mode="json")
+                    elapsed = time.monotonic() - started
             observation = {"response": response, "requested_version": version["version"],
                            "route_before": before, "route_after": runtime.snapshot(name),
                            "release_digest": digest}

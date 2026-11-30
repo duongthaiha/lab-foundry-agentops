@@ -9,8 +9,29 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from openai import APIStatusError
+
 from .contracts import LabError, canonical, parse_json, require
 from .delivery_contracts import MAX_OUTPUT_TOKENS
+
+AGENT_ENDPOINT_UNROUTABLE = "Subdomain does not map to a resource"
+
+
+def agent_endpoint_unroutable(exc: BaseException) -> bool:
+    """The account gateway has no agent-endpoint route (any agent name 404s), unlike a missing agent."""
+    if not isinstance(exc, APIStatusError) or exc.status_code != 404:
+        return False
+    body = exc.body if isinstance(exc.body, dict) else {}
+    error = body.get("error") if isinstance(body.get("error"), dict) else body
+    path = str(exc.request.url.path) if exc.request is not None else ""
+    message = error.get("message")
+    return (error.get("code") == "ResourceNotFound" and isinstance(message, str)
+            and message.startswith(AGENT_ENDPOINT_UNROUTABLE)
+            and "/agents/" in path and "/endpoint/protocols/" in path)
+
+
+def pinned_agent_reference(name: str, version: str) -> dict:
+    return {"agent_reference": {"type": "agent_reference", "name": name, "version": version}}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -201,17 +222,31 @@ class Foundry:
                 "Runtime endpoint version drift")
         # A release-local agent has one regular version and an explicitly pinned endpoint.
         # This avoids an undocumented draft/version query parameter for the harness.
+        kwargs = {"input": question, "max_output_tokens": MAX_OUTPUT_TOKENS, "metadata": {"release_digest": digest}}
+        conversation = None
         with self.client.get_openai_client(agent_name=name, max_retries=0, timeout=60) as client:
-            conversation = client.conversations.create()
-            response = client.responses.create(
-                conversation=conversation.id, input=question, max_output_tokens=MAX_OUTPUT_TOKENS,
-                metadata={"release_digest": digest},
-                extra_headers={"Foundry-Features": "MicrosoftCopilot=V1Preview"},
-            )
-            result = response.model_dump(mode="json")
+            try:
+                conversation = client.conversations.create()
+            except APIStatusError as exc:
+                if runtime != "prompt" or not agent_endpoint_unroutable(exc):
+                    raise
+            if conversation is not None:
+                result = client.responses.create(
+                    conversation=conversation.id, **kwargs,
+                    extra_headers={"Foundry-Features": "MicrosoftCopilot=V1Preview"},
+                ).model_dump(mode="json")
+        selection = "agent-endpoint"
+        if conversation is None:
+            # Prompt only: the project route with the pinned version; never a versionless (latest) reference.
+            selection = "project-route-pinned-version"
+            with self.client.get_openai_client(max_retries=0, timeout=60) as client:
+                conversation = client.conversations.create()
+                result = client.responses.create(
+                    conversation=conversation.id, **kwargs, extra_body=pinned_agent_reference(name, version),
+                ).model_dump(mode="json")
         after = self.get_agent(name)
         require(after["agent_endpoint"] == before["agent_endpoint"], "Endpoint changed during invocation")
         return {"response": result, "requested_version": version, "route_before": rules,
                 "route_after": rules, "conversation_id": conversation.id,
-                "runtime": runtime, "release_digest": digest,
+                "runtime": runtime, "release_digest": digest, "selection": selection,
                 "observed_at": datetime.now(timezone.utc).isoformat()}

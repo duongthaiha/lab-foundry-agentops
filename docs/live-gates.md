@@ -21,6 +21,11 @@ permission was added. Actual OIDC login has not run.
 
 ## Temporary reviewer deferral
 
+For the separate, time-boxed `unattended-lab` approval mode used to validate
+full native promotion end to end, see
+[native-pipeline.md](native-pipeline.md#github-controls-and-private-configuration).
+It is limited to 24-hour policies and does not relax any other gate.
+
 At the user's request on 2026-11-26, the `required_reviewers` protection was
 removed from `dev`, `test`, `labprod` and `platform`. Independent read-back
 confirmed the environments were preserved, their exact `main` branch policies

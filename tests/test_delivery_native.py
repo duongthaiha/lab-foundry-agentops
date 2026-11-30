@@ -10,6 +10,7 @@ from azure.core.credentials import AccessToken
 from openai import NotFoundError
 
 from agentops.contracts import LabError, fingerprint, parse_json
+from agentops.delivery_azure import agent_endpoint_unroutable
 from agentops.delivery_contracts import release
 from agentops.delivery_native import NativeDelivery, NativeRuntime, selected
 
@@ -425,6 +426,59 @@ class NativeDeliveryTests(unittest.TestCase):
             if kind == "harness":
                 self.assertEqual(requests[-1].headers["Foundry-Features"], "MicrosoftCopilot=V1Preview")
 
+    def test_prompt_consumer_uses_project_route_with_selected_version_only_when_gateway_cannot_route(self):
+        gateway = {"error": {"code": "ResourceNotFound", "message": "Subdomain does not map to a resource."}}
+        for kind, served in (("prompt", "1"), ("prompt", "2"), ("hosted", None), ("harness", None)):
+            with self.subTest(kind=kind, served=served):
+                world = NativeFixture(kind)
+                name = "contoso-" + kind
+                before = world.runtime.snapshot(name)
+                requests, conversations = [], []
+                def wire(request):
+                    requests.append(request)
+                    if "/agents/" in request.url.path:
+                        return httpx.Response(404, json=gateway)
+                    if request.url.path.endswith("/conversations"):
+                        return httpx.Response(200, json={"id": "project-conversation", "object": "conversation",
+                                                         "created_at": 1})
+                    reference = parse_json(request.content)["agent_reference"]
+                    return httpx.Response(200, json={
+                        "id": "response-project", "object": "response", "status": "completed", "output": [],
+                        "agent_reference": {"name": reference["name"], "version": served}})
+                credential = SimpleNamespace(get_token=lambda *args, **kwargs:
+                                             AccessToken("offline-token", 9999999999))
+                endpoint = "https://unit.services.ai.azure.com/api/projects/lab"
+                with AIProjectClient(endpoint, credential, allow_preview=True) as project:
+                    # Each OpenAI client owns (and closes) its transport, as in production.
+                    world.foundry.client.get_openai_client.side_effect = lambda **kwargs: (
+                        project.get_openai_client(
+                            http_client=httpx.Client(transport=httpx.MockTransport(wire)), **kwargs))
+                    invoke = lambda: world.runtime.invoke_serving(
+                        name, "synthetic question", "a" * 64, before, conversations.append, Mock())
+                    if kind != "prompt":
+                        with self.assertRaises(NotFoundError):
+                            invoke()
+                        self.assertEqual(len(requests), 1)
+                        self.assertEqual(conversations, [])
+                        continue
+                    if served != "1":
+                        with self.assertRaisesRegex(LabError, "did not confirm the native serving version"):
+                            invoke()
+                        continue
+                    result = invoke()
+                self.assertEqual(result["version"], "1")
+                self.assertEqual(result["selection"], "project-route-selector-resolved-version")
+                self.assertTrue(result["agent_endpoint_unavailable"])
+                self.assertEqual(conversations, ["project-conversation"])
+                self.assertIn(f"/agents/{name}/endpoint/protocols/openai/conversations", requests[0].url.path)
+                self.assertTrue(all("/agents/" not in req.url.path for req in requests[1:]))
+                body = parse_json(requests[-1].content)
+                self.assertEqual(body["agent_reference"], {"type": "agent_reference", "name": name, "version": "1"})
+                self.assertEqual(body["conversation"], "project-conversation")
+                self.assertFalse({"model", "previous_response_id", "agent_session_id"} & body.keys())
+                self.assertEqual(world.serving, "1")
+                world.agents.update_details.assert_not_called()
+
     def test_real_sdk_consumer_failure_retains_only_safe_request_details(self):
         for operation, code, safe_code, redacted in (
             ("responses.create", "DeploymentNotFound", "DeploymentNotFound", False),
@@ -486,6 +540,21 @@ class NativeDeliveryTests(unittest.TestCase):
                 world.agents.create_version.assert_not_called()
                 world.agents.update_details.assert_not_called()
                 evaluator.assert_not_called()
+
+    def test_only_the_unroutable_agent_gateway_error_is_classified_for_fallback(self):
+        agent = "https://unit.invalid/api/projects/lab/agents/a/endpoint/protocols/openai/conversations"
+        gateway = {"code": "ResourceNotFound", "message": "Subdomain does not map to a resource."}
+        def error(url, body):
+            return NotFoundError("x", response=httpx.Response(404, request=httpx.Request("POST", url)), body=body)
+        self.assertTrue(agent_endpoint_unroutable(error(agent, gateway)))
+        self.assertTrue(agent_endpoint_unroutable(error(agent, {"error": gateway})))
+        for url, body in ((agent, {"code": "ConversationNotFound", "message": gateway["message"]}),
+                          (agent, {"code": "ResourceNotFound", "message": "Agent version not found."}),
+                          (agent, "Subdomain does not map to a resource."),
+                          ("https://unit.invalid/api/projects/lab/openai/v1/conversations", gateway)):
+            with self.subTest(url=url, body=body):
+                self.assertFalse(agent_endpoint_unroutable(error(url, body)))
+        self.assertFalse(agent_endpoint_unroutable(RuntimeError("Subdomain does not map to a resource.")))
 
     def test_consumer_failure_stage_does_not_reuse_an_earlier_conversation(self):
         world, journal, delivery, bundle, digest, definition = self.setup_delivery()
