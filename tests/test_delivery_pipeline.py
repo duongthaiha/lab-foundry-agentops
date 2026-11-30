@@ -7,6 +7,9 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import httpx2 as httpx
+from openai import NotFoundError
+
 from agentops.contracts import LabError, canonical, fingerprint, parse_json
 from agentops.delivery import REPO
 from agentops.delivery_contracts import release
@@ -151,8 +154,12 @@ class PipelineTests(unittest.TestCase):
     def run_stage(self, env, value, action="promote", **kwargs):
         self.counter += 1
         config = self.configs[env]
+        bounds = policy(config, self.bundles)
+        if action == "diagnose-baseline":
+            bounds.update(id="diagnostic-only", actions=[action], release_digests=[fingerprint(value)],
+                          allow_bootstrap=False)
         return execute(
-            self.worlds[env].foundry, self.journal, policy(config, self.bundles), config, value,
+            self.worlds[env].foundry, self.journal, bounds, config, value,
             fingerprint(value), f"123-{self.counter}-{env}-{action}", action,
             kwargs.get("reauthorize", lambda: None), kwargs.get("source_loader", lambda digest: PAGES),
             kwargs.get("upstream_check", lambda upstream, receipt:
@@ -328,6 +335,33 @@ class PipelineTests(unittest.TestCase):
         result = self.run_stage("dev", self.bundles[0])
         self.assertEqual(result["status"], "promoted")
 
+    def test_native_api_failure_preserves_baseline_reservation_and_private_diagnostics(self):
+        world = self.worlds["dev"]
+        error = NotFoundError("DO_NOT_PERSIST_SERVICE_MESSAGE", response=httpx.Response(
+            404, request=httpx.Request("POST", "https://unit.invalid/responses")), body={"code": None})
+        world.client.responses.create.side_effect = error
+        with self.assertRaises(NotFoundError) as caught:
+            self.run_stage("dev", self.bundles[0])
+        self.assertIs(caught.exception, error)
+        attempt = next(iter(self.journal.state["delivery_pipeline"]["attempts"].values()))
+        self.assertEqual(attempt["status"], "failed-before-cutover")
+        self.assertTrue(attempt["verified_serving_unchanged"])
+        self.assertEqual(attempt["reserved_usd"], 0.5)
+        self.assertFalse(attempt["full_gate_passed"])
+        native = self.journal.state["native"]["dev"]
+        self.assertEqual(native["history"][-1]["request_failure"], {
+            "service": "foundry", "stage": "consumer-before", "operation": "responses.create",
+            "error_type": "NotFoundError", "http_status": 404,
+            "service_error_code": None, "service_error_code_redacted": False,
+        })
+        self.assertEqual((world.serving, len(world.versions)), ("1", 1))
+        self.assertEqual(native["candidates"], {})
+        self.assertEqual(native["retained"], {})
+        self.assertEqual(native["serving"], {})
+        self.assertEqual(self.journal.state["dev_smoke"], {"preserved-history": {"used": 5}})
+        self.assertNotIn("DO_NOT_PERSIST", repr(self.journal.saved))
+        self.assertNotIn("request_failure", public_receipt(attempt))
+
     def test_uncertain_rollback_can_be_retried_after_cutover_effect(self):
         self.run_stage("dev", self.bundles[0])
         self.run_stage("dev", self.bundles[1])
@@ -349,12 +383,85 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(row["status"] in ("promoted", "rolled-back")
                             for row in self.journal.state["delivery_pipeline"]["attempts"].values()))
 
+    def test_baseline_diagnostic_rechecks_only_failed_dev_baseline_without_promoting(self):
+        world, value = self.worlds["dev"], self.bundles[0]
+        failure = NotFoundError("private detail", response=httpx.Response(
+            404, request=httpx.Request("POST", "https://unit.invalid/responses")), body={"code": "404"})
+        world.client.responses.create.side_effect = failure
+        with self.assertRaises(NotFoundError):
+            self.run_stage("dev", value)
+        world.client.responses.create.side_effect = world.respond
+        world.agents.reset_mock()
+        source, upstream = Mock(side_effect=AssertionError), Mock(side_effect=AssertionError)
+        res = self.run_stage("dev", value, "diagnose-baseline", source_loader=source, upstream_check=upstream)
+        self.assertEqual((res["status"], res["full_gate_passed"], res["evidence_type"]),
+                         ("baseline-responded", False, "live-baseline-diagnostic"))
+        self.assertGreater(res["measured_upper_bound_usd"], 0)
+        self.assertEqual(res["reserved_usd"], 0.5)
+        self.assertEqual(world.client.responses.create.call_count, 2)
+        self.assertEqual(world.serving, "1")
+        for field in ("serving", "candidates", "retained"):
+            self.assertEqual(self.journal.state["native"]["dev"][field], {})
+        world.agents.update_details.assert_not_called()
+        world.agents.create_version.assert_not_called()
+        source.assert_not_called()
+        upstream.assert_not_called()
+        with self.assertRaisesRegex(LabError, "already diagnosed"):
+            self.run_stage("dev", value, "diagnose-baseline")
+        self.assertEqual(world.client.responses.create.call_count, 2)
+        self.assertEqual(len(self.journal.state["delivery_pipeline"]["attempts"]), 2)
+
+    def test_baseline_diagnostic_refuses_unrelated_or_drifted_state_before_request(self):
+        value = self.bundles[0]
+        with self.assertRaisesRegex(LabError, "failed dev promotion"):
+            self.run_stage("dev", value, "diagnose-baseline")
+        world = self.worlds["dev"]
+        world.agents.create_version.assert_not_called()
+        world.client.responses.create.assert_not_called()
+        world.client.responses.create.side_effect = NotFoundError("private", response=httpx.Response(
+            404, request=httpx.Request("POST", "https://unit.invalid/responses")), body={})
+        with self.assertRaises(NotFoundError):
+            self.run_stage("dev", value)
+        history = self.journal.state["native"]["dev"]["history"][-1]
+        history["consumer_before"] = {"version": "1"}
+        with self.assertRaisesRegex(LabError, "initial baseline response"):
+            self.run_stage("dev", value, "diagnose-baseline")
+        del history["consumer_before"]
+        world.versions["1"]["definition"]["model"] = "another-deployment"
+        with self.assertRaisesRegex(LabError, "baseline definition"):
+            self.run_stage("dev", value, "diagnose-baseline")
+        self.assertEqual(world.client.responses.create.call_count, 1)
+
+    def test_failed_diagnostic_reports_original_exception_and_cannot_repeat_or_cut_over(self):
+        world, value = self.worlds["dev"], self.bundles[0]
+        failure = NotFoundError("sensitive", response=httpx.Response(
+            404, request=httpx.Request("POST", "https://unit.invalid/responses")), body={"code": "NotFound"})
+        world.client.responses.create.side_effect = failure
+        with self.assertRaises(NotFoundError):
+            self.run_stage("dev", value)
+        with self.assertRaises(NotFoundError) as caught:
+            self.run_stage("dev", value, "diagnose-baseline")
+        self.assertIs(caught.exception, failure)
+        row = self.journal.state["delivery_pipeline"]["attempts"]["123-2-dev-diagnose-baseline"]
+        self.assertEqual((row["status"], row["verified_serving_unchanged"], row["full_gate_passed"]),
+                         ("failed-before-cutover", True, False))
+        diagnostic = self.journal.state["native"]["dev"]["history"][-1]
+        self.assertEqual((diagnostic["action"], diagnostic["request_failure"]["service_error_code"]),
+                         ("verify-serving", "NotFound"))
+        with self.assertRaisesRegex(LabError, "already diagnosed"):
+            self.run_stage("dev", value, "diagnose-baseline")
+        self.assertEqual(world.client.responses.create.call_count, 2)
+        self.assertEqual((world.serving, len(world.versions)), ("1", 1))
+
 
 class AuthorizationTests(unittest.TestCase):
     def auth(self, environment="dev", action="promote", mutate=None):
         config, value = settings(environment), bundle()
         bounds = policy(config, [value])
-        path = ".github/workflows/" + ("promote.yml" if action == "promote" else "rollback.yml")
+        path = ".github/workflows/" + {"promote": "promote.yml", "rollback": "rollback.yml",
+                                      "diagnose-baseline": "diagnose-dev-baseline.yml"}[action]
+        if action == "diagnose-baseline":
+            bounds.update(actions=[action], allow_bootstrap=False)
         env = {
             "LIVE_DELIVERY_ENABLED": "true", "DELIVERY_POLICY": canonical(bounds).decode(),
             "DELIVERY_BINDING": canonical(config).decode(), "GITHUB_ACTIONS": "true",
@@ -402,6 +509,24 @@ class AuthorizationTests(unittest.TestCase):
                 authorize({**env, "DELIVERY_POLICY": canonical({**bounds, **change}).decode()},
                           "dev", "promote", digest, read, NOW)
             read.assert_not_called()
+
+    def test_baseline_diagnostic_requires_dev_only_policy_and_fresh_human_approval(self):
+        action = "diagnose-baseline"
+        env, bounds, config, read, digest = self.auth(action=action)
+        self.assertEqual(authorize(env, "dev", action, digest, read, NOW), (bounds, config))
+        for change in ({"allow_bootstrap": True}, {"actions": [action, "promote"]},
+                       {"release_digests": [digest, "f" * 64]}):
+            with self.subTest(change=change), self.assertRaisesRegex(LabError, "diagnostic"):
+                authorize({**env, "DELIVERY_POLICY": canonical({**bounds, **change}).decode()},
+                          "dev", action, digest, read, NOW)
+        for target in ("test", "labprod"):
+            env, _, _, read, digest = self.auth(target, action)
+            with self.assertRaisesRegex(LabError, "diagnostic"):
+                authorize(env, target, action, digest, read, NOW)
+        env, _, _, read, digest = self.auth(action=action, mutate=lambda route, row:
+                                            [] if route.endswith("/approvals") else row)
+        with self.assertRaisesRegex(LabError, "no recorded human approval"):
+            authorize(env, "dev", action, digest, read, NOW)
 
     def test_closed_or_spoofed_workflow_fails_before_any_github_or_azure_access(self):
         env, _, _, _, digest = self.auth()

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 import httpx2 as httpx
 from azure.ai.projects import AIProjectClient
 from azure.core.credentials import AccessToken
+from openai import NotFoundError
 
 from agentops.contracts import LabError, fingerprint, parse_json
 from agentops.delivery_contracts import release
@@ -423,3 +424,86 @@ class NativeDeliveryTests(unittest.TestCase):
             self.assertFalse({"agent_reference", "agent_session_id", "model", "previous_response_id"} & body.keys())
             if kind == "harness":
                 self.assertEqual(requests[-1].headers["Foundry-Features"], "MicrosoftCopilot=V1Preview")
+
+    def test_real_sdk_consumer_failure_retains_only_safe_request_details(self):
+        for operation, code, safe_code, redacted in (
+            ("responses.create", "DeploymentNotFound", "DeploymentNotFound", False),
+            ("conversations.create", "ConversationNotFound", "ConversationNotFound", False),
+            ("responses.create", "DO_NOT_PERSIST_UNKNOWN_CODE", None, True),
+            ("responses.create", None, None, False),
+        ):
+            with self.subTest(operation=operation, code=code):
+                world, journal, delivery, bundle, digest, definition = self.setup_delivery()
+                requests = []
+                message = {
+                    "DeploymentNotFound": "The API deployment for this resource does not exist. DO_NOT_PERSIST_TAIL",
+                    "ConversationNotFound": "No conversation found with id 'DO_NOT_PERSIST_ID'.",
+                }.get(code, "DO_NOT_PERSIST_SERVICE_MESSAGE mentions a model, agent or conversation")
+                def wire(request):
+                    requests.append(request)
+                    if request.url.path.endswith("/conversations") and operation == "responses.create":
+                        return httpx.Response(200, json={
+                            "id": "fresh-wire-conversation", "object": "conversation", "created_at": 1})
+                    headers = {"x-private": "DO_NOT_PERSIST_HEADER", "x-ms-request-id": "DO_NOT_PERSIST_HEADER"}
+                    if safe_code:
+                        headers["apim-request-id"] = "ae13383f-a0de-48f5-82d0-c69e028520ef"
+                    return httpx.Response(404, headers=headers, json={
+                        "error": {"code": code, "message": message,
+                                  "param": "model" if safe_code else "DO_NOT_PERSIST_PARAM",
+                                  "innererror": {"code": "ModelNotFound" if safe_code else "DO_NOT_PERSIST_INNER"},
+                                  "details": {"private": "DO_NOT_PERSIST_BODY"}}})
+                credential = SimpleNamespace(get_token=lambda *args, **kwargs:
+                                             AccessToken("offline-token", 9999999999))
+                evaluator = Mock()
+                with AIProjectClient("https://unit.services.ai.azure.com/api/projects/lab",
+                                     credential, allow_preview=True) as project, \
+                        httpx.Client(transport=httpx.MockTransport(wire)) as http:
+                    world.foundry.client.get_openai_client.side_effect = lambda **kwargs: (
+                        project.get_openai_client(http_client=http, **kwargs))
+                    with self.assertRaises(NotFoundError):
+                        delivery.evaluate(bundle, digest, definition, evaluator)
+                attempt = journal.saved[-1]["native"]["dev"]["history"][-1]
+                self.assertEqual(attempt["error_type"], "NotFoundError")
+                expected_failure = {
+                    "service": "foundry", "stage": "consumer-before", "operation": operation,
+                    "error_type": "NotFoundError", "http_status": 404,
+                    "service_error_code": safe_code, "service_error_code_redacted": redacted,
+                }
+                if safe_code:
+                    expected_failure["service_request_id"] = "ae13383f-a0de-48f5-82d0-c69e028520ef"
+                    expected_failure["inner_service_error_code"] = "ModelNotFound"
+                    expected_failure["service_error_param"] = "model"
+                    expected_failure["service_message_kind"] = ("deployment-does-not-exist"
+                                                                if code == "DeploymentNotFound"
+                                                                else "conversation-not-found")
+                self.assertEqual(attempt["request_failure"], expected_failure)
+                self.assertEqual(attempt.get("consumer_conversations", []),
+                                 ["fresh-wire-conversation"] if operation == "responses.create" else [])
+                self.assertEqual(len(requests), 2 if operation == "responses.create" else 1)
+                self.assertNotIn("DO_NOT_PERSIST", repr(journal.saved))
+                self.assertEqual(world.serving, "1")
+                self.assertEqual(journal.state["native"]["dev"]["candidates"], {})
+                world.agents.create_version.assert_not_called()
+                world.agents.update_details.assert_not_called()
+                evaluator.assert_not_called()
+
+    def test_consumer_failure_stage_does_not_reuse_an_earlier_conversation(self):
+        world, journal, delivery, bundle, digest, definition = self.setup_delivery()
+        error = NotFoundError("private message", response=httpx.Response(
+            404, request=httpx.Request("POST", "https://unit.invalid/conversations")),
+            body={"code": "ConversationNotFound"})
+        def conversation():
+            if world.conversation_count == 2:
+                raise error
+            return world.conversation()
+        world.client.conversations.create.side_effect = conversation
+        with self.assertRaises(NotFoundError) as caught:
+            delivery.evaluate(bundle, digest, definition, Mock())
+        self.assertIs(caught.exception, error)
+        attempt = journal.saved[-1]["native"]["dev"]["history"][-1]
+        self.assertEqual(attempt["request_failure"]["stage"], "consumer-during")
+        self.assertEqual(attempt["request_failure"]["operation"], "conversations.create")
+        self.assertEqual(attempt["consumer_conversations"], ["fresh-conversation-1"])
+        self.assertEqual(world.serving, "1")
+        world.agents.create_version.assert_called_once()
+        world.agents.update_details.assert_not_called()
