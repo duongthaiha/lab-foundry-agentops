@@ -1,10 +1,12 @@
 # Native dev -> test -> prod delivery and rollback
 
-**Implemented, not yet exercised against all three live environments.** These
+**Exercised live in two three-environment lifecycles (2026-11-30).** Releases A,
+B and D were promoted dev → test → labprod, negative candidates C and E were
+rejected in dev with serving unchanged, and labprod was rolled back twice. See
+[live lifecycle evidence](findings.md#live-lifecycle-evidence-2026-11-30). These
 workflows call the real Foundry/Blob/Search adapters, not the simulator.
 `tests/test_delivery_pipeline.py` exercises the complete orchestrator with
-service fixtures. That is not Azure deployment evidence. The earlier successful
-dev smoke remains separate evidence.
+service fixtures. The earlier successful dev smoke remains separate evidence.
 
 Scope: ordinary Prompt agents, two direct MCP dependencies, and the existing
 `dev`, `test`, `labprod` GitHub environments. `labprod` targets
@@ -382,8 +384,8 @@ If that evidence is inconclusive, use **Diagnose existing dev baseline**, not
 `allow_bootstrap: false`. Keep test and labprod closed. After a separate
 go-ahead, open dev admission for the new run, dispatch with the original
 `artifact_run_id` and `digest`, and approve its dev environment in GitHub.
-Close dev admission when it terminates. The job consumes one of the ten
-operations and retains its own $0.50 reservation even if the request fails.
+Close dev admission when it terminates. The job consumes one of the twenty
+lifetime operations and retains its own $0.50 reservation even if the request fails.
 It allows one diagnostic request sequence per failed promotion: one fresh
 conversation and one response on the unmodified serving endpoint. It never
 bootstraps, creates a candidate, evaluates, cuts over or advances downstream.
@@ -421,3 +423,9 @@ fails the stage. Results record `selection` as
 selected version, but it is weaker than endpoint-side selection: it does not
 prove the native endpoint itself routes to it. Re-test the native endpoint
 after any account recreation and remove the fallback when the route works.
+
+**Later observation (2026-11-30).** In lifecycle 1, dev releases A, B and C still
+recorded `project-route-selector-resolved-version`. In lifecycle 2, dev releases
+D and E recorded `native-endpoint-without-override`, and test and labprod were
+native throughout. The dev 404 was transient, so the fallback is now a removal
+candidate. Keep it only while account-recreation re-tests are still pending.

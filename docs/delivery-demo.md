@@ -1,5 +1,11 @@
 # Three-track delivery demo: implemented milestone and remaining gates
 
+**Live update (2026-11-30):** two complete ordinary-Prompt lifecycles ran
+through dev, test and labprod: promotion, negative rejection and rollback. See
+[live lifecycle evidence](findings.md#live-lifecycle-evidence-2026-11-30). The
+statements below about missing three-environment evidence describe the earlier
+milestone. Hosted, harness and memory gaps still remain.
+
 **Ordinary-Prompt update:** [the native pipeline](native-pipeline.md) now wires
 the controller, authenticated context inspection, model grading, upstream
 readback and rollback into protected GitHub workflows. Its complete sequence
