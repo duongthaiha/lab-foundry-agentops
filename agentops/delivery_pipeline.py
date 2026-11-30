@@ -30,6 +30,8 @@ WORKFLOWS = {"promote": "promote.yml", "rollback": "rollback.yml",
 RESERVATION_USD = 0.50
 APPROVAL_MODES = {"human", "unattended-lab"}
 UNATTENDED_LIFETIME = timedelta(hours=24)
+# Ledger-wide ceiling across all policies; usage is never reset by a new policy ID.
+MAX_LIFETIME_OPERATIONS = 20
 SETTLED = {"promoted", "rejected", "rolled-back", "failed-before-mutation", "failed-before-cutover",
            "baseline-responded"}
 BASELINE = {
@@ -109,7 +111,7 @@ def authorize(environ: dict, environment: str, action: str, digest: str,
             "Price observation is stale")
     require(0 < finite(policy["estimated_monthly_usd"], "monthly estimate") <= 500,
             "Original $500 monthly estimate bound remains in force")
-    require(type(policy["max_operations"]) is int and 1 <= policy["max_operations"] <= 10
+    require(type(policy["max_operations"]) is int and 1 <= policy["max_operations"] <= MAX_LIFETIME_OPERATIONS
             and type(policy["allow_bootstrap"]) is bool, "Invalid attempt or bootstrap allowance")
     check_diagnostic_scope(policy, environment, action, digest)
     require(fingerprint(config) == policy["binding_digest"], "Reviewed environment binding changed")

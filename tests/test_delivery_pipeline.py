@@ -568,7 +568,7 @@ class AuthorizationTests(unittest.TestCase):
 
     def test_changed_image_release_bounds_or_journal_are_not_accepted(self):
         env, bounds, config, read, digest = self.auth()
-        for change in ({"expires_at": "2026-11-26T00:00:00Z"}, {"max_operations": 11},
+        for change in ({"expires_at": "2026-11-26T00:00:00Z"}, {"max_operations": 21},
                        {"release_digests": ["e" * 64]}, {"price_checked_at": "2026-11-19T00:00:00Z"},
                        {"estimated_monthly_usd": 501}):
             with self.subTest(change=change), self.assertRaises(LabError):

@@ -259,9 +259,13 @@ evidence remain mandatory, and their measured upper bounds are still recorded.
 The separate **$0.50 cumulative operation reservation** is still enforced;
 removing the case cap does not remove that operation bound. Reservations and
 measured usage stay in the ledger, including failed attempts, and are never
-reset by changing policy IDs. At most ten pipeline stage/rollback attempts are
-allowed across policies; this is separate from, and does not reset, the retained
-dev-smoke history. Eight operations cover A/B/C/rollback below.
+reset by changing policy IDs. `max_operations` is a **lifetime** ceiling compared
+with every attempt in the shared ledger, not a per-policy budget; a policy may set
+at most twenty. This is separate from, and does not reset, the retained
+dev-smoke history. The first live lifecycle used ten attempts (two failed dev
+attempts plus A/B/C/rollback); a second lifecycle (new release, negative
+candidate, rollback) needs five more, so its policies set `max_operations` to at
+most sixteen.
 These checks are not a provider billing hard cap: a charge can occur before
 the client observes an error, and standing resource cost continues while idle.
 
