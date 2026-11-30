@@ -53,6 +53,8 @@ The stage sequence is:
 7. Persist retained rollback intent, pin the native selector to the candidate
    at 100%, then invoke the stable endpoint with a fresh conversation and **no
    version override**. A missing/wrong service-reported version fails the stage.
+   For prompt agents whose per-agent endpoint is unroutable at the gateway, see
+   [the pinned project-route fallback](#root-cause-of-the-2026-11-27-dev-404-and-the-prompt-agent-fallback).
 
 There is no unconditional "implementation incomplete" exception in this
 entrypoint. It remains closed until its actual authorization prerequisites are
@@ -144,9 +146,22 @@ Restore and read back the owner reviewer, exact `main` branch policy and
 `can_admins_bypass=false` on **all three environments**, following
 [the existing restoration checklist](live-gates.md#temporary-reviewer-deferral).
 The narrow dev-smoke unattended exception is not extended to full promotion.
-Each stage and each rollback waits for the named human's environment approval;
-the controller additionally checks that run's approval history.
-The agent must never approve its own deployment.
+By default (`approval_mode` absent or `"human"`) each stage and each rollback
+waits for the named human's environment approval; the controller additionally
+checks that run's approval history. The agent must never approve its own
+deployment.
+
+**Time-boxed unattended lab validation.** At the owner's explicit request, a
+policy may set `"approval_mode": "unattended-lab"` so the workflow itself can be
+validated end to end without a per-stage click. It is accepted only when the
+policy lifetime is **at most 24 hours**, and the environment still has the exact
+`main` branch policy and `can_admins_bypass=false`. It waives only the
+required-reviewer rule and the run's approval-history record; admission,
+main-only dispatch, current main SHA, binding digest, release/action allowlists,
+price freshness, the $500 projection, operation/$0.50 accounting, leases,
+evaluation, upstream receipts and rollback protections are unchanged. Removing
+reviewers is a separate, deliberate environment change: restore them and
+return to `"human"` mode (new policy IDs) as soon as the validation completes.
 
 Set the following separately in each GitHub environment:
 
@@ -215,9 +230,13 @@ The policy schema is:
   "price_checked_at": "<UTC timestamp, at most seven days old>",
   "estimated_monthly_usd": 260,
   "max_operations": 10,
-  "allow_bootstrap": true
+  "allow_bootstrap": true,
+  "approval_mode": "human"
 }
 ```
+
+`approval_mode` is optional and defaults to `"human"`; `"unattended-lab"` is the
+time-boxed exception described above.
 
 The monthly estimate is illustrative, **not observed spend or a quote**.
 Replace it with the reviewed estimate based on current prices. Use a
@@ -365,3 +384,36 @@ It allows one diagnostic request sequence per failed promotion: one fresh
 conversation and one response on the unmodified serving endpoint. It never
 bootstraps, creates a candidate, evaluates, cuts over or advances downstream.
 `baseline-responded` verifies the baseline only; it is not release acceptance.
+
+### Root cause of the 2026-11-27 dev 404 and the prompt-agent fallback
+
+Release A run 46044578611 and diagnostic run 46330819669 both failed on the
+**per-agent endpoint route**
+`{project}/agents/{name}/endpoint/protocols/openai/{conversations|responses}`.
+Direct probes against the recreated dev account showed the gateway returning
+HTTP 404 with body code `ResourceNotFound` and message
+`Subdomain does not map to a resource.` for **every** agent name (including
+nonexistent ones) and every api-version, while the project route
+`{project}/openai/v1/...` served the same agent normally. The request was
+rejected by the front door before reaching the agent, so the agent, version,
+model, protocol configuration and RBAC were not the cause.
+
+For **prompt agents only**, the consumer (native evaluation, serving check and
+dev smoke) now falls back to the project route when, and only when, the error is
+exactly that gateway signature: `APIStatusError` 404, code `ResourceNotFound`,
+message starting `Subdomain does not map to a resource`, and a request path
+containing both `/agents/` and `/endpoint/protocols/`. Any other 404 (missing
+conversation, agent or version), any other status and any hosted or harness
+agent re-raise unchanged.
+
+A versionless `agent_reference` on the project route serves the **latest**
+version, not the selector. The fallback therefore resolves the selector by a
+control-plane read, pins that exact version in `agent_reference`, verifies the
+service-reported version, and re-reads the selector afterwards; any mismatch
+fails the stage. Results record `selection` as
+`native-endpoint-without-override` or `project-route-selector-resolved-version`
+(`project-route-pinned-version` for dev smoke) and
+`agent_endpoint_unavailable`. This proves the release is serving at the
+selected version, but it is weaker than endpoint-side selection: it does not
+prove the native endpoint itself routes to it. Re-test the native endpoint
+after any account recreation and remove the fallback when the route works.

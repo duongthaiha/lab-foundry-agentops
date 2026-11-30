@@ -28,6 +28,8 @@ from .delivery_native import NativeDelivery, NativeRuntime
 WORKFLOWS = {"promote": "promote.yml", "rollback": "rollback.yml",
              "diagnose-baseline": "diagnose-dev-baseline.yml"}
 RESERVATION_USD = 0.50
+APPROVAL_MODES = {"human", "unattended-lab"}
+UNATTENDED_LIFETIME = timedelta(hours=24)
 SETTLED = {"promoted", "rejected", "rolled-back", "failed-before-mutation", "failed-before-cutover",
            "baseline-responded"}
 BASELINE = {
@@ -85,8 +87,10 @@ def authorize(environ: dict, environment: str, action: str, digest: str,
     config = parse_json(environ.get("DELIVERY_BINDING", ""))
     fields(policy, {"mode", "id", "source_revision", "binding_digest", "release_digests", "actions",
                     "valid_from", "expires_at", "price_checked_at",
-                    "estimated_monthly_usd", "max_operations", "allow_bootstrap"})
+                    "estimated_monthly_usd", "max_operations", "allow_bootstrap"}, {"approval_mode"})
     require(policy["mode"] == "prompt-delivery-v1", "Wrong native delivery policy")
+    approval = policy.get("approval_mode", "human")
+    require(approval in APPROVAL_MODES, "Unsupported approval mode")
     identifier(policy["id"], "policy ID")
     require(re.fullmatch(r"[0-9a-f]{40}", policy["source_revision"]) is not None, "Reviewed operator SHA required")
     require(isinstance(policy["release_digests"], list) and 1 <= len(policy["release_digests"]) <= 10,
@@ -99,6 +103,8 @@ def authorize(environ: dict, environment: str, action: str, digest: str,
             "Operation was not authorized")
     start, end = instant(policy["valid_from"]), instant(policy["expires_at"])
     require(start <= now < end and end - start <= timedelta(days=7), "Delivery policy is expired or too long")
+    require(approval == "human" or end - start <= UNATTENDED_LIFETIME,
+            "Unattended lab approval is limited to a 24-hour policy")
     require(timedelta(0) <= now - instant(policy["price_checked_at"]) <= timedelta(days=7),
             "Price observation is stale")
     require(0 < finite(policy["estimated_monthly_usd"], "monthly estimate") <= 500,
@@ -127,6 +133,9 @@ def authorize(environ: dict, environment: str, action: str, digest: str,
             and branches["total_count"] == 1 and branches["branch_policies"][0]["name"] == "main"
             and branches["branch_policies"][0]["type"] == "branch",
             "Environment must be main-only with administrator bypass disabled")
+    if approval == "unattended-lab":
+        # Explicit, short-lived lab opt-in: every other gate stays, only the human review is waived.
+        return policy, config
     require(any(item.get("reviewer", {}).get("login") == "duongthaiha"
                 for rule in protected["protection_rules"] if rule["type"] == "required_reviewers"
                 for item in rule.get("reviewers", [])), "Delivery requires the owner's environment review gate")

@@ -501,6 +501,29 @@ class AuthorizationTests(unittest.TestCase):
             with self.assertRaisesRegex(LabError, "no recorded human approval"):
                 authorize(env, "labprod", action, digest, read, NOW)
 
+    def test_unattended_lab_mode_waives_only_human_review_for_a_short_policy(self):
+        no_review = lambda route, result: [] if route.endswith("/approvals") else (
+            {**result, "protection_rules": []} if "protection_rules" in result else result)
+        for environment in ("dev", "test", "labprod"):
+            env, bounds, config, read, digest = self.auth(environment, mutate=no_review)
+            bounds["approval_mode"] = "unattended-lab"
+            env["DELIVERY_POLICY"] = canonical(bounds).decode()
+            self.assertEqual(authorize(env, environment, "promote", digest, read, NOW), (bounds, config))
+            with self.assertRaisesRegex(LabError, "no recorded human approval|review gate"):
+                authorize({**env, "DELIVERY_POLICY": canonical({**bounds, "approval_mode": "human"}).decode()},
+                          environment, "promote", digest, read, NOW)
+        for change, message in (({"approval_mode": "auto"}, "Unsupported approval mode"),
+                                ({"expires_at": "2026-11-28T00:00:01Z"}, "24-hour")):
+            with self.subTest(change=change), self.assertRaisesRegex(LabError, message):
+                authorize({**env, "DELIVERY_POLICY": canonical({**bounds, **change}).decode()},
+                          "labprod", "promote", digest, read, NOW)
+        drifted = lambda route, result: {**no_review(route, result), "can_admins_bypass": True} if (
+            "protection_rules" in result) else no_review(route, result)
+        env, bounds, _, read, digest = self.auth(mutate=drifted)
+        bounds["approval_mode"] = "unattended-lab"
+        with self.assertRaisesRegex(LabError, "administrator bypass"):
+            authorize({**env, "DELIVERY_POLICY": canonical(bounds).decode()}, "dev", "promote", digest, read, NOW)
+
     def test_obsolete_spend_and_waiver_metadata_are_rejected_before_external_access(self):
         env, bounds, _, _, digest = self.auth()
         for change in ({"spend_checked_at": None}, {"spend_observed_usd": 0}, {"spend_waiver": {}}):

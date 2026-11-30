@@ -12,7 +12,7 @@ from azure.core.exceptions import ResourceNotFoundError
 from openai import APIError, APIStatusError
 
 from .contracts import ENVIRONMENTS, digest_value, fields, fingerprint, instant, require, utc_now
-from .delivery_azure import project_shape
+from .delivery_azure import agent_endpoint_unroutable, pinned_agent_reference, project_shape
 from .delivery_contracts import MAX_OUTPUT_TOKENS, validate
 
 
@@ -179,7 +179,12 @@ class NativeRuntime:
 
     def invoke_serving(self, name: str, question: str, operation_digest: str, expected: dict,
                        on_conversation: Callable[[str], None], on_session: Callable[[dict], None]) -> dict:
-        """Observe the native selector, never request the expected version or an existing session."""
+        """Observe the native selector, never request the expected version or an existing session.
+
+        Prompt agents fall back only when the account gateway cannot route agent endpoints at all.
+        The project route then serves the selector-resolved version explicitly, because a versionless
+        reference there means latest, not the selector; the selector must not move during the call.
+        """
         digest_value(operation_digest, "operation release digest")
         before = self.snapshot(name)
         require(before == expected, "Serving drift before consumer invocation")
@@ -191,14 +196,33 @@ class NativeRuntime:
             kwargs["max_tool_calls"] = 2
         if runtime == "harness":
             kwargs["extra_headers"] = {"Foundry-Features": "MicrosoftCopilot=V1Preview"}
+        conversation = None
         with self.foundry.client.get_openai_client(agent_name=name, max_retries=0, timeout=60) as client:
             self.check_write()
-            conversation = client.conversations.create()
-            on_conversation(conversation.id)
-            self.check_write()
-            started = time.monotonic()
-            response = client.responses.create(conversation=conversation.id, **kwargs).model_dump(mode="json")
-            elapsed = time.monotonic() - started
+            try:
+                conversation = client.conversations.create()
+            except APIStatusError as exc:
+                if runtime != "prompt" or not agent_endpoint_unroutable(exc):
+                    raise
+            if conversation is not None:
+                on_conversation(conversation.id)
+                self.check_write()
+                started = time.monotonic()
+                response = client.responses.create(conversation=conversation.id, **kwargs).model_dump(mode="json")
+                elapsed = time.monotonic() - started
+        selection = "native-endpoint-without-override"
+        if conversation is None:
+            selection = "project-route-selector-resolved-version"
+            with self.foundry.client.get_openai_client(max_retries=0, timeout=60) as client:
+                self.check_write()
+                conversation = client.conversations.create()
+                on_conversation(conversation.id)
+                self.check_write()
+                started = time.monotonic()
+                response = client.responses.create(
+                    conversation=conversation.id, extra_body=pinned_agent_reference(name, before["version"]),
+                    **kwargs).model_dump(mode="json")
+                elapsed = time.monotonic() - started
         reference = response.get("agent_reference")
         actual_version = reference.get("version") if isinstance(reference, dict) else None
         session_id = response.get("agent_session_id")
@@ -225,7 +249,8 @@ class NativeRuntime:
                 "operation_release_digest": operation_digest, "latency_seconds": elapsed,
                 "usage": response.get("usage"),
                 "tool_call_count": sum(item.get("type") == "mcp_call" for item in response.get("output", [])),
-                "observed_at": utc_now(), "selection": "native-endpoint-without-override"}
+                "observed_at": utc_now(), "selection": selection,
+                "agent_endpoint_unavailable": selection != "native-endpoint-without-override"}
 
     def cutover(self, name: str, version: str, previous: dict) -> dict:
         require(self.snapshot(name) == previous, "Native serving changed before cutover")
