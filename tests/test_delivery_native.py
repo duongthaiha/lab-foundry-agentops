@@ -7,8 +7,10 @@ from unittest.mock import MagicMock, Mock, patch
 import httpx2 as httpx
 from azure.ai.projects import AIProjectClient
 from azure.core.credentials import AccessToken
+from openai import NotFoundError
 
 from agentops.contracts import LabError, fingerprint, parse_json
+from agentops.delivery_azure import agent_endpoint_unroutable
 from agentops.delivery_contracts import release
 from agentops.delivery_native import NativeDelivery, NativeRuntime, selected
 
@@ -423,3 +425,154 @@ class NativeDeliveryTests(unittest.TestCase):
             self.assertFalse({"agent_reference", "agent_session_id", "model", "previous_response_id"} & body.keys())
             if kind == "harness":
                 self.assertEqual(requests[-1].headers["Foundry-Features"], "MicrosoftCopilot=V1Preview")
+
+    def test_prompt_consumer_uses_project_route_with_selected_version_only_when_gateway_cannot_route(self):
+        gateway = {"error": {"code": "ResourceNotFound", "message": "Subdomain does not map to a resource."}}
+        for kind, served in (("prompt", "1"), ("prompt", "2"), ("hosted", None), ("harness", None)):
+            with self.subTest(kind=kind, served=served):
+                world = NativeFixture(kind)
+                name = "contoso-" + kind
+                before = world.runtime.snapshot(name)
+                requests, conversations = [], []
+                def wire(request):
+                    requests.append(request)
+                    if "/agents/" in request.url.path:
+                        return httpx.Response(404, json=gateway)
+                    if request.url.path.endswith("/conversations"):
+                        return httpx.Response(200, json={"id": "project-conversation", "object": "conversation",
+                                                         "created_at": 1})
+                    reference = parse_json(request.content)["agent_reference"]
+                    return httpx.Response(200, json={
+                        "id": "response-project", "object": "response", "status": "completed", "output": [],
+                        "agent_reference": {"name": reference["name"], "version": served}})
+                credential = SimpleNamespace(get_token=lambda *args, **kwargs:
+                                             AccessToken("offline-token", 9999999999))
+                endpoint = "https://unit.services.ai.azure.com/api/projects/lab"
+                with AIProjectClient(endpoint, credential, allow_preview=True) as project:
+                    # Each OpenAI client owns (and closes) its transport, as in production.
+                    world.foundry.client.get_openai_client.side_effect = lambda **kwargs: (
+                        project.get_openai_client(
+                            http_client=httpx.Client(transport=httpx.MockTransport(wire)), **kwargs))
+                    invoke = lambda: world.runtime.invoke_serving(
+                        name, "synthetic question", "a" * 64, before, conversations.append, Mock())
+                    if kind != "prompt":
+                        with self.assertRaises(NotFoundError):
+                            invoke()
+                        self.assertEqual(len(requests), 1)
+                        self.assertEqual(conversations, [])
+                        continue
+                    if served != "1":
+                        with self.assertRaisesRegex(LabError, "did not confirm the native serving version"):
+                            invoke()
+                        continue
+                    result = invoke()
+                self.assertEqual(result["version"], "1")
+                self.assertEqual(result["selection"], "project-route-selector-resolved-version")
+                self.assertTrue(result["agent_endpoint_unavailable"])
+                self.assertEqual(conversations, ["project-conversation"])
+                self.assertIn(f"/agents/{name}/endpoint/protocols/openai/conversations", requests[0].url.path)
+                self.assertTrue(all("/agents/" not in req.url.path for req in requests[1:]))
+                body = parse_json(requests[-1].content)
+                self.assertEqual(body["agent_reference"], {"type": "agent_reference", "name": name, "version": "1"})
+                self.assertEqual(body["conversation"], "project-conversation")
+                self.assertFalse({"model", "previous_response_id", "agent_session_id"} & body.keys())
+                self.assertEqual(world.serving, "1")
+                world.agents.update_details.assert_not_called()
+
+    def test_real_sdk_consumer_failure_retains_only_safe_request_details(self):
+        for operation, code, safe_code, redacted in (
+            ("responses.create", "DeploymentNotFound", "DeploymentNotFound", False),
+            ("conversations.create", "ConversationNotFound", "ConversationNotFound", False),
+            ("responses.create", "DO_NOT_PERSIST_UNKNOWN_CODE", None, True),
+            ("responses.create", None, None, False),
+        ):
+            with self.subTest(operation=operation, code=code):
+                world, journal, delivery, bundle, digest, definition = self.setup_delivery()
+                requests = []
+                message = {
+                    "DeploymentNotFound": "The API deployment for this resource does not exist. DO_NOT_PERSIST_TAIL",
+                    "ConversationNotFound": "No conversation found with id 'DO_NOT_PERSIST_ID'.",
+                }.get(code, "DO_NOT_PERSIST_SERVICE_MESSAGE mentions a model, agent or conversation")
+                def wire(request):
+                    requests.append(request)
+                    if request.url.path.endswith("/conversations") and operation == "responses.create":
+                        return httpx.Response(200, json={
+                            "id": "fresh-wire-conversation", "object": "conversation", "created_at": 1})
+                    headers = {"x-private": "DO_NOT_PERSIST_HEADER", "x-ms-request-id": "DO_NOT_PERSIST_HEADER"}
+                    if safe_code:
+                        headers["apim-request-id"] = "ae13383f-a0de-48f5-82d0-c69e028520ef"
+                    return httpx.Response(404, headers=headers, json={
+                        "error": {"code": code, "message": message,
+                                  "param": "model" if safe_code else "DO_NOT_PERSIST_PARAM",
+                                  "innererror": {"code": "ModelNotFound" if safe_code else "DO_NOT_PERSIST_INNER"},
+                                  "details": {"private": "DO_NOT_PERSIST_BODY"}}})
+                credential = SimpleNamespace(get_token=lambda *args, **kwargs:
+                                             AccessToken("offline-token", 9999999999))
+                evaluator = Mock()
+                with AIProjectClient("https://unit.services.ai.azure.com/api/projects/lab",
+                                     credential, allow_preview=True) as project, \
+                        httpx.Client(transport=httpx.MockTransport(wire)) as http:
+                    world.foundry.client.get_openai_client.side_effect = lambda **kwargs: (
+                        project.get_openai_client(http_client=http, **kwargs))
+                    with self.assertRaises(NotFoundError):
+                        delivery.evaluate(bundle, digest, definition, evaluator)
+                attempt = journal.saved[-1]["native"]["dev"]["history"][-1]
+                self.assertEqual(attempt["error_type"], "NotFoundError")
+                expected_failure = {
+                    "service": "foundry", "stage": "consumer-before", "operation": operation,
+                    "error_type": "NotFoundError", "http_status": 404,
+                    "service_error_code": safe_code, "service_error_code_redacted": redacted,
+                }
+                if safe_code:
+                    expected_failure["service_request_id"] = "ae13383f-a0de-48f5-82d0-c69e028520ef"
+                    expected_failure["inner_service_error_code"] = "ModelNotFound"
+                    expected_failure["service_error_param"] = "model"
+                    expected_failure["service_message_kind"] = ("deployment-does-not-exist"
+                                                                if code == "DeploymentNotFound"
+                                                                else "conversation-not-found")
+                self.assertEqual(attempt["request_failure"], expected_failure)
+                self.assertEqual(attempt.get("consumer_conversations", []),
+                                 ["fresh-wire-conversation"] if operation == "responses.create" else [])
+                self.assertEqual(len(requests), 2 if operation == "responses.create" else 1)
+                self.assertNotIn("DO_NOT_PERSIST", repr(journal.saved))
+                self.assertEqual(world.serving, "1")
+                self.assertEqual(journal.state["native"]["dev"]["candidates"], {})
+                world.agents.create_version.assert_not_called()
+                world.agents.update_details.assert_not_called()
+                evaluator.assert_not_called()
+
+    def test_only_the_unroutable_agent_gateway_error_is_classified_for_fallback(self):
+        agent = "https://unit.invalid/api/projects/lab/agents/a/endpoint/protocols/openai/conversations"
+        gateway = {"code": "ResourceNotFound", "message": "Subdomain does not map to a resource."}
+        def error(url, body):
+            return NotFoundError("x", response=httpx.Response(404, request=httpx.Request("POST", url)), body=body)
+        self.assertTrue(agent_endpoint_unroutable(error(agent, gateway)))
+        self.assertTrue(agent_endpoint_unroutable(error(agent, {"error": gateway})))
+        for url, body in ((agent, {"code": "ConversationNotFound", "message": gateway["message"]}),
+                          (agent, {"code": "ResourceNotFound", "message": "Agent version not found."}),
+                          (agent, "Subdomain does not map to a resource."),
+                          ("https://unit.invalid/api/projects/lab/openai/v1/conversations", gateway)):
+            with self.subTest(url=url, body=body):
+                self.assertFalse(agent_endpoint_unroutable(error(url, body)))
+        self.assertFalse(agent_endpoint_unroutable(RuntimeError("Subdomain does not map to a resource.")))
+
+    def test_consumer_failure_stage_does_not_reuse_an_earlier_conversation(self):
+        world, journal, delivery, bundle, digest, definition = self.setup_delivery()
+        error = NotFoundError("private message", response=httpx.Response(
+            404, request=httpx.Request("POST", "https://unit.invalid/conversations")),
+            body={"code": "ConversationNotFound"})
+        def conversation():
+            if world.conversation_count == 2:
+                raise error
+            return world.conversation()
+        world.client.conversations.create.side_effect = conversation
+        with self.assertRaises(NotFoundError) as caught:
+            delivery.evaluate(bundle, digest, definition, Mock())
+        self.assertIs(caught.exception, error)
+        attempt = journal.saved[-1]["native"]["dev"]["history"][-1]
+        self.assertEqual(attempt["request_failure"]["stage"], "consumer-during")
+        self.assertEqual(attempt["request_failure"]["operation"], "conversations.create")
+        self.assertEqual(attempt["consumer_conversations"], ["fresh-conversation-1"])
+        self.assertEqual(world.serving, "1")
+        world.agents.create_version.assert_called_once()
+        world.agents.update_details.assert_not_called()

@@ -437,6 +437,36 @@ class DevSmokeTests(unittest.TestCase):
         self.assertEqual(body["conversation"], "wire-conversation")
         self.assertFalse({"agent_reference", "model", "previous_response_id"} & body.keys())
 
+    def test_smoke_falls_back_to_pinned_project_route_only_for_unroutable_agent_gateway(self):
+        setup = smoke_fixture()
+        policy, binding, bundle, world, journal, response, pages, knowledge = setup
+        requests = []
+        def wire(request):
+            requests.append(request)
+            if "/agents/" in request.url.path:
+                return httpx.Response(404, json={"error": {
+                    "code": "ResourceNotFound", "message": "Subdomain does not map to a resource."}})
+            if request.url.path.endswith("/conversations"):
+                return httpx.Response(200, json={"id": "project-conversation", "object": "conversation",
+                                                 "created_at": 1})
+            return httpx.Response(200, json={"object": "response", **response})
+        credential = SimpleNamespace(get_token=lambda *a, **k: AccessToken("offline-token", 9999999999))
+        with AIProjectClient(binding["target"]["project_endpoint"], credential, allow_preview=True) as project:
+            world.foundry.client.get_openai_client.side_effect = lambda **kwargs: project.get_openai_client(
+                http_client=httpx.Client(transport=httpx.MockTransport(wire)), **kwargs)
+            result, _ = self.execute(setup)
+        self.assertEqual(result["status"], "smoke-passed")
+        self.assertEqual(result["selection"], "project-route-pinned-version")
+        self.assertEqual(result["conversation_id"], "project-conversation")
+        self.assertEqual(len(requests), 3)
+        self.assertIn("/agents/dev-smoke-", requests[0].url.path)
+        self.assertTrue(all("/agents/" not in request.url.path for request in requests[1:]))
+        body = parse_json(requests[-1].content)
+        self.assertEqual(body["agent_reference"], {"type": "agent_reference",
+                                                   "name": response["agent_reference"]["name"], "version": "1"})
+        self.assertEqual(body["conversation"], "project-conversation")
+        self.assertEqual(body["max_tool_calls"], 2)
+
     def test_judge_uses_actual_sdk_auth_structured_output_and_exact_response_binding(self):
         setup = smoke_fixture()
         _, binding, bundle, _, _, observed, pages, _ = setup

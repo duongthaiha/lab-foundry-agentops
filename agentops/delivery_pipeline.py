@@ -25,9 +25,13 @@ from .delivery_evaluation import grade
 from .delivery_knowledge import acquire_source, materialize, verify_knowledge
 from .delivery_native import NativeDelivery, NativeRuntime
 
-WORKFLOWS = {"promote": "promote.yml", "rollback": "rollback.yml"}
+WORKFLOWS = {"promote": "promote.yml", "rollback": "rollback.yml",
+             "diagnose-baseline": "diagnose-dev-baseline.yml"}
 RESERVATION_USD = 0.50
-SETTLED = {"promoted", "rejected", "rolled-back", "failed-before-mutation", "failed-before-cutover"}
+APPROVAL_MODES = {"human", "unattended-lab"}
+UNATTENDED_LIFETIME = timedelta(hours=24)
+SETTLED = {"promoted", "rejected", "rolled-back", "failed-before-mutation", "failed-before-cutover",
+           "baseline-responded"}
 BASELINE = {
     "kind": "prompt", "model": "gpt-5-mini", "tools": [], "tool_choice": "none",
     "instructions": "No evaluated release has been promoted. Reply only: AgentOps lab is not ready.",
@@ -58,6 +62,14 @@ def validate_configuration(config: dict, environment: str) -> None:
                 "Environments cannot share a Foundry project")
 
 
+def check_diagnostic_scope(policy: dict, environment: str, action: str, digest: str) -> None:
+    if "diagnose-baseline" in policy["actions"] or action == "diagnose-baseline":
+        require(environment == "dev" and action == "diagnose-baseline"
+                and policy["actions"] == [action] and policy["release_digests"] == [digest]
+                and policy["allow_bootstrap"] is False,
+                "A baseline diagnostic requires dev, a diagnostic-only policy, one digest and no bootstrap")
+
+
 def authorize(environ: dict, environment: str, action: str, digest: str,
               read=gh, now: datetime | None = None) -> tuple[dict, dict]:
     """Local environment spoofing is insufficient: verify GitHub run, protections and Entra separately."""
@@ -75,8 +87,10 @@ def authorize(environ: dict, environment: str, action: str, digest: str,
     config = parse_json(environ.get("DELIVERY_BINDING", ""))
     fields(policy, {"mode", "id", "source_revision", "binding_digest", "release_digests", "actions",
                     "valid_from", "expires_at", "price_checked_at",
-                    "estimated_monthly_usd", "max_operations", "allow_bootstrap"})
+                    "estimated_monthly_usd", "max_operations", "allow_bootstrap"}, {"approval_mode"})
     require(policy["mode"] == "prompt-delivery-v1", "Wrong native delivery policy")
+    approval = policy.get("approval_mode", "human")
+    require(approval in APPROVAL_MODES, "Unsupported approval mode")
     identifier(policy["id"], "policy ID")
     require(re.fullmatch(r"[0-9a-f]{40}", policy["source_revision"]) is not None, "Reviewed operator SHA required")
     require(isinstance(policy["release_digests"], list) and 1 <= len(policy["release_digests"]) <= 10,
@@ -89,12 +103,15 @@ def authorize(environ: dict, environment: str, action: str, digest: str,
             "Operation was not authorized")
     start, end = instant(policy["valid_from"]), instant(policy["expires_at"])
     require(start <= now < end and end - start <= timedelta(days=7), "Delivery policy is expired or too long")
+    require(approval == "human" or end - start <= UNATTENDED_LIFETIME,
+            "Unattended lab approval is limited to a 24-hour policy")
     require(timedelta(0) <= now - instant(policy["price_checked_at"]) <= timedelta(days=7),
             "Price observation is stale")
     require(0 < finite(policy["estimated_monthly_usd"], "monthly estimate") <= 500,
             "Original $500 monthly estimate bound remains in force")
     require(type(policy["max_operations"]) is int and 1 <= policy["max_operations"] <= 10
             and type(policy["allow_bootstrap"]) is bool, "Invalid attempt or bootstrap allowance")
+    check_diagnostic_scope(policy, environment, action, digest)
     require(fingerprint(config) == policy["binding_digest"], "Reviewed environment binding changed")
     validate_configuration(config, environment)
     run_id, attempt = environ.get("GITHUB_RUN_ID", ""), environ.get("GITHUB_RUN_ATTEMPT", "")
@@ -116,6 +133,9 @@ def authorize(environ: dict, environment: str, action: str, digest: str,
             and branches["total_count"] == 1 and branches["branch_policies"][0]["name"] == "main"
             and branches["branch_policies"][0]["type"] == "branch",
             "Environment must be main-only with administrator bypass disabled")
+    if approval == "unattended-lab":
+        # Explicit, short-lived lab opt-in: every other gate stays, only the human review is waived.
+        return policy, config
     require(any(item.get("reviewer", {}).get("login") == "duongthaiha"
                 for rule in protected["protection_rules"] if rule["type"] == "required_reviewers"
                 for item in rule.get("reviewers", [])), "Delivery requires the owner's environment review gate")
@@ -259,6 +279,29 @@ def bootstrap(foundry, bundle: dict, policy: dict, definitions: dict, owned_agen
             "Bootstrap selector read-back differs")
 
 
+def failed_baseline_attempt(ledger: dict, native: dict, name: str, digest: str, binding_digest: str) -> dict:
+    attempts = ledger["attempts"].values()
+    failed = [row for row in attempts if row["environment"] == "dev" and row["action"] == "promote"
+              and row["release_digest"] == digest and row["binding_digest"] == binding_digest
+              and row["status"] == "failed-before-cutover" and row.get("verified_serving_unchanged")
+              and row.get("safe_before") and row.get("error_type") == "NotFoundError"]
+    require(len(failed) == 1 and ledger.get("agents", {}).get("dev") == name,
+            "A matching failed dev promotion and its unchanged owned baseline are required")
+    parent = failed[0]
+    require(not any(row.get("diagnoses_attempt") == parent["run_key"] for row in attempts),
+            "This failed dev promotion was already diagnosed; no automatic retry")
+    history = [row for row in native.get("history", []) if row.get("action") == "evaluate"
+               and row.get("release_digest") == digest
+               and instant(parent["started_at"]) <= instant(row["started_at"]) <= instant(parent["completed_at"])]
+    require(len(history) == 1 and history[0].get("status") == "failed"
+            and history[0].get("error_type") == "NotFoundError" and history[0].get("before") == parent["safe_before"]
+            and len(history[0].get("consumer_conversations", [])) == 1 and "consumer_before" not in history[0],
+            "The failed promotion did not stop at the initial baseline response")
+    require(not any(native.get(key) for key in ("candidates", "serving", "retained")),
+            "A candidate, serving receipt or retained cutover makes a baseline diagnostic inapplicable")
+    return parent
+
+
 def execute(foundry, journal, policy: dict, config: dict, bundle: dict, digest: str,
             run_key: str, action: str, reauthorize, source_loader, upstream_check) -> dict:
     validate(bundle)
@@ -273,6 +316,7 @@ def execute(foundry, journal, policy: dict, config: dict, bundle: dict, digest: 
     require(foundry.target == binding["target"], "Authenticated target differs")
     environment = foundry.target["environment"]
     validate_configuration(config, environment)
+    check_diagnostic_scope(policy, environment, action, digest)
     with journal.locked() as state:
         view = LockedJournal(journal, state, reauthorize)
         view.check()
@@ -284,11 +328,15 @@ def execute(foundry, journal, policy: dict, config: dict, bundle: dict, digest: 
             and row["release_digest"] == digest for row in pending)),
             "An uncertain operation needs reconciliation or its exact rollback")
         require(run_key not in attempts, "Attempt already exists; never replay uncertain usage")
+        binding_digest = fingerprint(config)
+        if action == "diagnose-baseline":
+            parent = failed_baseline_attempt(ledger, state.get("native", {}).get(environment, {}),
+                                             bundle["agent"], digest, binding_digest)
         require(len(attempts) < policy["max_operations"], "Lifetime operation allowance exhausted")
         prior_policy = ledger["policies"].setdefault(policy["id"], fingerprint(policy))
         require(prior_policy == fingerprint(policy), "Policy ID cannot be reused with different bounds")
         attempt = {"status": "reserved", "environment": environment, "action": action,
-                   "release_digest": digest, "binding_digest": fingerprint(config),
+                   "release_digest": digest, "binding_digest": binding_digest,
                    "reserved_usd": RESERVATION_USD, "measured_upper_bound_usd": 0,
                    "started_at": utc_now(), "run_key": run_key, "full_gate_passed": False,
                    "mutation_started": False}
@@ -322,6 +370,24 @@ def execute(foundry, journal, policy: dict, config: dict, bundle: dict, digest: 
                 runtime.snapshot(bundle["agent"]) if foundry.get_agent(bundle["agent"]) is not None else None)
             view.save(state)
             delivery = NativeDelivery(runtime, view, inspector, environment)
+            if action == "diagnose-baseline":
+                name = bundle["agent"]
+                before = attempt["safe_before"]
+                require(before == parent["safe_before"], "The failed promotion's dev baseline has changed")
+                baseline = foundry.get_version(name, before["version"])
+                require(baseline["status"] == "active" and not baseline.get("draft", False)
+                        and baseline.get("metadata", {}).get("purpose") == "prompt-pipeline-baseline-v1"
+                        and project_shape(baseline["definition"], BASELINE) == BASELINE,
+                        "Only the unchanged tools-disabled baseline definition may be diagnosed")
+                mutation_started = True
+                attempt.update({"mutation_started": True, "phase": "baseline-diagnostic",
+                                "diagnoses_attempt": parent["run_key"]})
+                view.save(state)
+                delivery.verify_serving(bundle, digest, expected=before)
+                attempt.update({"status": "baseline-responded", "evidence_type": "live-baseline-diagnostic",
+                                "completed_at": utc_now()})
+                view.save(state)
+                return attempt
             if action == "promote":
                 native = state.get("native", {}).get(environment, {})
                 serving = native.get("serving", {}).get(bundle["agent"])
@@ -383,7 +449,7 @@ def execute(foundry, journal, policy: dict, config: dict, bundle: dict, digest: 
             status = "reconcile-required"
             if not mutation_started:
                 status = "failed-before-mutation"
-            elif action == "promote":
+            elif action in ("promote", "diagnose-baseline"):
                 try:
                     view.check()
                     native = state.get("native", {}).get(environment, {})
